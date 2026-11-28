@@ -62,11 +62,10 @@ jobs:
             mkdir -p "$RUNNER_TEMP/apex-commercial"
             git archive "$pr7" static/commercial | tar -x -C "$RUNNER_TEMP/apex-commercial"
             echo "COMMERCIAL_ROOT=$RUNNER_TEMP/apex-commercial/static/commercial" >> "$GITHUB_ENV"
-            echo "COMMERCIAL_FLAGS=--commercial-snapshot" >> "$GITHUB_ENV"
           fi
       - run: |
           python -m pytest -q qa/test_commercial.py --commercial-root "$COMMERCIAL_ROOT" \
-            ${COMMERCIAL_FLAGS:-} --junitxml=commercial-checks.xml
+            --junitxml=commercial-checks.xml
       - uses: actions/upload-artifact@v4
         if: always()
         with:

@@ -142,7 +142,7 @@ def test_demo_emergency_and_message_remain_simulated(page, shop):
     assert not shop
 
 
-def test_each_demo_calendar_control_has_a_unique_id(page, shop, request):
+def test_each_demo_calendar_control_has_a_unique_id(page, shop):
     page.goto(BASE_URL + COMMERCIAL + "demo.html")
     expect(page.locator("#tplStatus")).to_contain_text("Templates loaded")
     page.get_by_role("button", name="Book an appointment", exact=True).click()
@@ -151,7 +151,7 @@ def test_each_demo_calendar_control_has_a_unique_id(page, shop, request):
         "(buttons) => buttons.map(button => button.id)"
     )
     assert len(ids) == 2 and all(ids)
-    if len(set(ids)) != len(ids):
-        if request.config.getoption("--commercial-snapshot"):
-            pytest.xfail("PR #7 renders duplicate calendar button IDs")
-        pytest.fail("The booking download controls must have unique IDs")
+    # Regression: a card rendered into both the chat and the dashboard preview
+    # gave two elements the same id, so one download control was dead.
+    assert len(set(ids)) == len(ids), f"duplicate calendar button ids: {ids}"
+    page.locator("#" + ids[0]).click()
