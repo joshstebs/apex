@@ -8,6 +8,17 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     DB_PATH=/data/voice_agents.db \
     PORT=8000
 
+# Build metadata: the commit this image was built from, so a running container can
+# be traced to source. Pass with --build-arg when building.
+ARG GIT_COMMIT=unknown
+ARG GIT_BRANCH=unknown
+ARG BUILD_TIME=unknown
+LABEL org.opencontainers.image.revision="${GIT_COMMIT}" \
+      org.opencontainers.image.ref.name="${GIT_BRANCH}" \
+      org.opencontainers.image.created="${BUILD_TIME}" \
+      org.opencontainers.image.title="ApexVoice" \
+      org.opencontainers.image.source="https://github.com/joshstebs/apex"
+
 WORKDIR /app
 
 COPY requirements.txt .
