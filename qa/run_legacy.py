@@ -46,9 +46,12 @@ def child_environment(directory: str, stem: str) -> dict:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--child", type=Path)
-    args = parser.parse_args()
+    args, passthrough = parser.parse_known_args()
     if args.child:
         install_egress_guard()
+        # Give the script its own argv so scripts that call argparse/unittest see
+        # their normal command line instead of the runner's flags.
+        sys.argv = [str(args.child), *passthrough]
         runpy.run_path(str(args.child), run_name="__main__")
         return
 
