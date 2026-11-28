@@ -5,8 +5,13 @@ import pytest
 
 @pytest.fixture
 def tenants(request):
-    if not request.config.getoption("--tenant-fixture-plugin"):
-        pytest.skip("Integrated tenancy fixture is pending")
+    """Two independent tenants against the live tenant API.
+
+    The integrated fixture is registered by qa/conftest.py when
+    --tenant-fixture-plugin is passed, which CI does. Without it these checks
+    would silently pass as skips, so the marker is required rather than
+    optional.
+    """
     return request.getfixturevalue("tenant_world")
 
 
