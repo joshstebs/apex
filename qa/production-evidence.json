@@ -1,9 +1,37 @@
 {
-  "credential_history": {"status": "blocked"},
-  "webhook_controls": {"status": "blocked"},
-  "model_boundaries": {"status": "blocked"},
-  "emergency_handoff": {"status": "blocked"},
-  "customer_data": {"status": "blocked"},
-  "provider_readiness": {"status": "blocked"},
-  "oracle_soak": {"status": "blocked"}
+  "credential_history": {
+    "status": "blocked",
+    "note": "No historical credential alerts have been reviewed or rotated in this session.",
+    "offlineProgress": "qa/ runs a redacted gitleaks snapshot scan and a commit-range scan on every pull request; both pass on main. That prevents new leaks but does not resolve historical alerts."
+  },
+  "webhook_controls": {
+    "status": "blocked",
+    "note": "Signature rejection and idempotency are proven offline only; freshness and ingress limits are not enforced on live traffic.",
+    "offlineProgress": "Unsigned, forged and tampered callbacks are rejected before side effects; duplicate CallSid admission is refused; staging rate limits are exercised. Verified against a loopback Redis, not SignalWire."
+  },
+  "model_boundaries": {
+    "status": "blocked",
+    "note": "No live model has been driven through a real call; the provider has never seen this prompt.",
+    "offlineProgress": "A provider outage, rate limit or malformed reply cannot confirm a booking, invent a price or fire an extraction tool. Tenant prompts state missing services or hours as not provided. Action receipts do not exist yet."
+  },
+  "emergency_handoff": {
+    "status": "blocked",
+    "note": "Emergency guidance is prompt-level only; there is no staffed handoff and no live transfer path.",
+    "offlineProgress": "The prompt directs callers to emergency services and a no-transfer tenant is told to take a message. Asking for a person creates a message record; it does not transfer."
+  },
+  "customer_data": {
+    "status": "blocked",
+    "note": "Retention limits are coded but no live data has been created or deleted, and transcripts are unencrypted in Redis.",
+    "offlineProgress": "Tenant delete purges every apex:t:{tenant}: Redis key before removing records, verified against real Redis with two tenants. Cross-tenant reads and writes are refused. Audio cache and clip TTLs are bounded. Log redaction is unit-tested."
+  },
+  "provider_readiness": {
+    "status": "blocked",
+    "note": "No live SignalWire, ElevenLabs or Hugging Face request has been made, and no carrier-native cutoff exists.",
+    "offlineProgress": "Duration enforcement is a watchdog polling about every 5 seconds near the deadline, bounding overshoot to roughly one active interval. SignalWire Dial timeLimit applies only to a dialed leg, which this app does not use, so an exact cutoff is not available and is not claimed. No billing alerts exist."
+  },
+  "oracle_soak": {
+    "status": "blocked",
+    "note": "The Oracle host has not accepted an SSH key, so no soak has been run on it. CI covers the native ARM64 container smoke check only.",
+    "offlineProgress": "qa/benchmark.py measures latency, memory, file descriptors and audio cache on this host and passes its check thresholds; the ARM64 container smoke job passes in CI."
+  }
 }
