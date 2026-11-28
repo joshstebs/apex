@@ -185,6 +185,13 @@ def apply_call_settlement(call_id: str, duration: int, source: str, carrier_stat
     status = carrier_status if authoritative == "carrier" else "stale_unsettled"
     if source == "carrier":
         status = carrier_status or "completed"
+    # Settlement must not erase whether the call captured a message. Staff use
+    # outcome_status to find follow-up work, so "settled" is only correct when
+    # nothing was recorded. The message itself lives in extracted_data.
+    captured = bool((call.get("extracted_data") or {}).get("save_receptionist_message"))
+    settlement_outcome = "recorded_for_followup" if captured else (
+        "settled" if authoritative == "carrier" else "stale_unsettled"
+    )
     db.update_call(call_id, {
         "status": status,
         "duration_seconds": int(duration),
@@ -194,7 +201,7 @@ def apply_call_settlement(call_id: str, duration: int, source: str, carrier_stat
         "cost_tts": cost["cost_tts"],
         "cost_total": cost["cost_total"],
         "settlement_source": authoritative if authoritative == "carrier" else source,
-        "outcome_status": "settled" if authoritative == "carrier" else "stale_unsettled",
+        "outcome_status": settlement_outcome,
     })
     if status == "stale_unsettled" and settings.UPSTASH_REDIS_REST_URL and settings.UPSTASH_REDIS_REST_TOKEN:
         try:
