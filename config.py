@@ -121,6 +121,20 @@ class AppSettings:
         default_db = "/tmp/voice_agents.db" if is_serverless_runtime() else "voice_agents.db"
         self.DB_PATH: str = os.getenv("DB_PATH", default_db)
 
+        # Multi-tenant routing. Off during rollout: while false, the legacy
+        # single-business configuration below still drives calls.
+        self.TENANCY_ENABLED: bool = os.getenv("TENANCY_ENABLED", "false").strip().lower() in ("1", "true", "yes")
+        # Tenant metadata lives in its own store so a tenant delete can purge it
+        # without touching operator call state.
+        default_tenancy = "/tmp/tenancy.db" if is_serverless_runtime() else "tenancy.db"
+        self.TENANCY_DB_PATH: str = os.getenv("TENANCY_DB_PATH", default_tenancy)
+        try:
+            session_ttl = int(os.getenv("SESSION_TTL_SECONDS", "43200"))
+        except (TypeError, ValueError):
+            session_ttl = 43200
+        # The contract caps customer sessions at 12 hours.
+        self.SESSION_TTL_SECONDS: int = max(300, min(session_ttl, 43200))
+
     def get_webhook_signing_key(self) -> str:
         """Returns the configured SignalWire Signing Key (or API Token fallback)."""
         return self.SIGNALWIRE_SIGNING_KEY or self.SIGNALWIRE_API_TOKEN

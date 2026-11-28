@@ -19,5 +19,4 @@ def browser_type_launch_args(browser_type_launch_args):
 
 def pytest_addoption(parser):
     parser.addoption("--commercial-root", default="static/commercial")
-    parser.addoption("--commercial-snapshot", action="store_true")
     parser.addoption("--tenant-fixture-plugin")

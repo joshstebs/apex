@@ -7,15 +7,11 @@ From the repository root, use Python 3.12, Redis 7 with `redis-server` and `redi
 ```sh
 python -m pip install -r requirements.txt -r qa/requirements.txt
 python -m qa.run_legacy
-python -m pytest -q qa/test_calls.py qa/test_tenant_contract.py
+python -m pytest -q qa/test_calls.py qa/test_legacy_runner.py qa/test_tenant_contract.py
 python -m qa.benchmark --check --output /tmp/apex-benchmark.json
 
 python -m playwright install chromium
-git fetch origin 1567c013da05ea75af76e492449c93ecf4b24ae6
-commercial=$(mktemp -d)
-git archive 1567c013da05ea75af76e492449c93ecf4b24ae6 static/commercial | tar -x -C "$commercial"
-python -m pytest -q qa/test_commercial.py \
-  --commercial-root "$commercial/static/commercial" --commercial-snapshot
+python -m pytest -q qa/test_commercial.py --commercial-root static/commercial
 
 python -m pip install bandit==1.9.4 pip-audit==2.10.1
 bandit -r -lll app.py api config.py database.py telephony.py voice_engine.py
