@@ -26,7 +26,7 @@ deliberate.
 
 ## Run locally
 
-Requires Python 3.11+ and dependencies from `requirements.txt`:
+Requires Python 3.12+ (the container image and CI both use 3.12) and dependencies from `requirements.txt`:
 
 ```sh
 python -m pip install -r requirements.txt

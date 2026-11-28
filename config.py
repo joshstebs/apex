@@ -2,6 +2,7 @@
 Configuration for ApexVoice AI (Vercel Serverless + SignalWire + ElevenLabs + Hugging Face)
 All secrets are read strictly from environment variables and never exposed via API responses.
 """
+import json
 import os
 
 def is_serverless_runtime() -> bool:
@@ -18,6 +19,34 @@ def is_hosted_runtime() -> bool:
     when a persistent volume is mounted. Serverless runtimes are always hosted.
     """
     return is_serverless_runtime() or os.getenv("APEX_HOSTED", "").strip().lower() in ("1", "true", "yes")
+
+def _bounded_int(name: str, default: int, low: int, high: int) -> int:
+    """Read an integer setting. Bad or out-of-range values fall back, never crash or go unbounded."""
+    raw = os.getenv(name)
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        value = int(str(raw).strip())
+    except ValueError:
+        return default
+    return max(low, min(high, value))
+
+
+def _tenant_overrides(raw: str) -> dict:
+    if not raw or not raw.strip():
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return {}
+    if not isinstance(parsed, dict):
+        return {}
+    out = {}
+    for key, value in parsed.items():
+        if isinstance(key, str) and isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= 50:
+            out[key] = value
+    return out
+
 
 class AppSettings:
     def __init__(self):
@@ -74,7 +103,22 @@ class AppSettings:
         self.TURSO_AUTH_TOKEN: str = os.getenv("TURSO_AUTH_TOKEN", "")
         
         # Hard Budget, Concurrency, Duration & Outbound Lock Guardrails
-        self.MAX_CONCURRENT_CALLS: int = int(os.getenv("MAX_CONCURRENT_CALLS", "1"))
+        # Platform-wide ceiling on simultaneous calls across every tenant. Default 1 keeps the
+        # original single-slot behaviour. Values above 1 switch admission to a multi-slot set;
+        # change it only while no call is active (see docs/PHASE2_REMEDIATION.md).
+        self.MAX_CONCURRENT_CALLS: int = _bounded_int("MAX_CONCURRENT_CALLS", 1, 1, 50)
+        # Per-tenant ceiling. A tenant can never exceed the platform ceiling, and holding its
+        # own slots never blocks another tenant.
+        self.TENANT_MAX_CONCURRENT_CALLS: int = _bounded_int("TENANT_MAX_CONCURRENT_CALLS", 1, 1, 50)
+        # Optional operator-set per-tenant ceilings, e.g. {"ten_abc": 3}. Set in the environment,
+        # never from tenant-editable configuration, so a customer cannot raise its own limit.
+        self.TENANT_CONCURRENCY_OVERRIDES: dict = _tenant_overrides(os.getenv("TENANT_CONCURRENCY_OVERRIDES", ""))
+        # Login throttling for the customer API.
+        self.LOGIN_MAX_FAILURES_PER_EMAIL: int = _bounded_int("LOGIN_MAX_FAILURES_PER_EMAIL", 8, 1, 1000)
+        self.LOGIN_MAX_FAILURES_PER_IP: int = _bounded_int("LOGIN_MAX_FAILURES_PER_IP", 30, 1, 10000)
+        self.LOGIN_THROTTLE_WINDOW_SECONDS: int = _bounded_int("LOGIN_THROTTLE_WINDOW_SECONDS", 900, 30, 86400)
+        # Name spoken as the owner on the single-business line only. Tenant calls never use it.
+        self.RECEPTIONIST_OWNER_NAME: str = os.getenv("RECEPTIONIST_OWNER_NAME", "Josh Stebs")
         self.MAX_CALL_DURATION_SECONDS: int = int(os.getenv("MAX_CALL_DURATION_SECONDS", "1200"))  # 20 minutes, webhook-level guard only
         try:
             grace = int(os.getenv("STALE_SETTLEMENT_GRACE_SECONDS", "300"))

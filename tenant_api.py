@@ -87,18 +87,35 @@ def build_router(service, get_service, admin_dependency):
 
     # --- session ---------------------------------------------------------
     @router.post("/api/auth/login")
-    def login(body: dict):
+    def login(body: dict, request: Request):
         email = str(body.get("email") or "").strip()
         password = str(body.get("password") or "")
         store = get_service().store
+        throttle = getattr(get_service(), "login_throttle", None)
+        # Only the socket address is trusted. A proxy header is client-controlled, so using it
+        # would let an attacker pick a fresh "address" for every guess.
+        client_ip = request.client.host if request.client else ""
+        if throttle is not None:
+            wait = throttle.blocked_for(email, client_ip)
+            if wait:
+                # Same body whether or not the email exists, and the password is not checked.
+                return JSONResponse(
+                    status_code=429,
+                    content=api_models.error_body(
+                        "rate_limited", "too many sign-in attempts, try again later"),
+                    headers={"Retry-After": str(wait), "Cache-Control": "no-store"})
         # auth.login resolves the tenant from the user record, so a caller
         # cannot choose which tenant to log into.
         try:
             token, session, user = get_service().auth.login(email, password)
         except AuthenticationFailed:
+            if throttle is not None:
+                throttle.record_failure(email, client_ip)
             # Identical body for an unknown email and a wrong password.
             return _error(401, api_models.error_body(
                 "unauthenticated", "email or password is incorrect"))
+        if throttle is not None:
+            throttle.record_success(email)
         tenant = store.get_tenant(user.tenant_id)
         return JSONResponse(api_models.login_response(token, session, user, tenant),
                             headers={"Cache-Control": "no-store"})

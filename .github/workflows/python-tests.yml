@@ -27,6 +27,9 @@ jobs:
       - run: python -m compileall -q app.py config.py database.py telephony.py voice_engine.py api qa
       - run: python -m qa.run_legacy
       - run: python -m pytest -q qa/test_calls.py qa/test_legacy_runner.py --junitxml=call-checks.xml
+      - run: python -m pytest -q test_phase2_remediation.py test_audit_tenant_settlement.py test_spending_caps.py --junitxml=phase2-checks.xml
+      # This module reloads config to exercise TENANCY_ENABLED, so it runs in its own process.
+      - run: python -m pytest -q test_tenancy_flag.py --junitxml=tenancy-flag-checks.xml
       - run: python -m pytest -q qa/test_tenant_contract.py --tenant-fixture-plugin --junitxml=tenancy-checks.xml
       - run: python -m qa.benchmark --check --output offline-benchmark.json
       - uses: actions/upload-artifact@v4
@@ -35,6 +38,8 @@ jobs:
           name: offline-call-results
           path: |
             call-checks.xml
+            phase2-checks.xml
+            tenancy-flag-checks.xml
             tenancy-checks.xml
             offline-benchmark.json
           if-no-files-found: ignore

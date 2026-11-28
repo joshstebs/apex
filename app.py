@@ -13,6 +13,7 @@ import sqlite3
 import sys
 import re
 import glob
+import hashlib
 import json
 import uuid
 import hmac
@@ -72,68 +73,203 @@ def get_tenancy():
     return tenancy_service
 
 
-def admit_tenant_call(context, call_record: Dict[str, Any]):
-    """Admit a call into one tenant's slot and budget.
+def tenant_concurrency_limit(tenant_id: str) -> int:
+    """How many calls one tenant may hold at once.
 
-    Two ceilings apply: the tenant's own single-call lock and plan limit, and the
-    platform-wide concurrency ceiling sized to provider account capacity. A
-    tenant holding its slot can never block another tenant, but the platform
-    ceiling still protects the carrier account.
+    Operator-set only (environment), so a customer cannot raise its own ceiling by editing
+    its configuration. Never more than the platform ceiling.
+    """
+    limit = settings.TENANT_CONCURRENCY_OVERRIDES.get(tenant_id, settings.TENANT_MAX_CONCURRENT_CALLS)
+    return max(1, min(limit, settings.MAX_CONCURRENT_CALLS))
+
+
+def admit_tenant_call(context, call_record: Dict[str, Any]):
+    """Admit a call into one tenant's slot and the platform budget.
+
+    Two layers apply. The tenant layer holds one of the tenant's own slots (its ceiling is
+    TENANT_MAX_CONCURRENT_CALLS, default 1) and enforces its plan minutes. The platform
+    layer is the same atomic admission the single-business path uses: it reserves budget,
+    takes a platform slot (ceiling MAX_CONCURRENT_CALLS) and writes durable call state.
+    Without the platform layer a tenant call has no budget reservation, no active-call
+    marker (so its first gather turn is told the session has ended) and nothing for the
+    carrier callback to settle.
 
     Returns (admitted, outcome) with outcome "created", "replay",
-    "duplicate" or "limit".
+    "duplicate", "paused" or "limit".
     """
+    from tenancy import CallAdmission, PlanLimitReached
+
     tenant_id = context.id
     call_id = call_record["id"]
-
-    # Platform ceiling: count active slots across all tenants.
-    try:
-        active = db.count_active_calls()
-    except Exception:
-        return False, None
-    if active >= settings.MAX_CONCURRENT_CALLS and not db.get_call(call_id):
-        # Still allow a replay of a call that already owns a slot.
-        holder = None
-        try:
-            holder = db._upstash_cmd(["GET", db.ACTIVE_CALL_KEY])
-        except Exception:
-            holder = None
-        if holder != call_id:
-            return False, "limit"
-
-    # Per-tenant admission through the published tenancy package.
-    client = getattr(get_tenancy(), "client", None)
+    service = get_tenancy()
+    client = getattr(service, "client", None)
     if client is None:
         # Without shared state a tenant call cannot be admitted safely.
         return False, None
-    from tenancy import CallAdmission
     admission = CallAdmission(
         client,
-        get_tenancy().usage,
+        service.usage,
         lock_ttl_seconds=settings.MAX_CALL_DURATION_SECONDS + 60,
+        max_concurrent=tenant_concurrency_limit(tenant_id),
     )
-    if not admission.try_admit(tenant_id, call_id):
-        # Distinguish "slot busy" from "plan exhausted" for a supportable answer.
-        if get_tenancy().usage.is_hard_stopped(tenant_id):
+
+    # Plan and operator-cap ceilings are checked before taking a slot, so a tenant that
+    # has already spent its allowance is refused even when a slot is free. Checking only
+    # on a failed slot acquisition let an over-cap call through whenever the tenant was
+    # idle, which is exactly when a new call arrives.
+    try:
+        # Count this tenant's calls already in progress when checking the plan, so
+        # concurrent calls cannot jointly exceed the allowance (Tink's note 5).
+        in_flight = admission.active_calls(tenant_id)
+    except Exception:
+        in_flight = []
+    try:
+        if service.usage.is_hard_stopped(tenant_id) or \
+                (service.usage.remaining_minutes(tenant_id, calls=in_flight) is not None
+                 and service.usage.remaining_minutes(tenant_id, calls=in_flight) <= 0):
             return False, "limit"
-        existing = db.get_call(call_id)
-        if existing is not None:
-            return True, "replay"
+    except Exception as exc:
+        log_ops_failure("tenant plan check", exc)
+        return False, None
+    try:
+        if service.usage.cap_exceeded(tenant_id):
+            db.note_ops_error("tenant_spending_cap_reached")
+            return False, "limit"
+    except Exception as exc:
+        # A cap that cannot be read must fail closed: admitting would bypass a ceiling
+        # the operator set deliberately.
+        log_ops_failure("tenant spending cap check", exc)
         return False, None
 
-    # The tenant slot is held; persist the tenant-scoped call record.
+    # Tenant layer. An exhausted plan is a normal refusal, not a server error.
+    took_tenant_slot = False
     try:
-        if db.get_call(call_id) is None:
-            db.create_call(call_record)
-        db.ensure_durable_call_state(call_id, {"call": call_record, "transcripts": []})
-    except Exception as exc:
-        log_ops_failure("tenant admission state", exc)
+        took_tenant_slot = admission.try_admit(tenant_id, call_id)
+    except PlanLimitReached:
+        return False, "limit"
+    if not took_tenant_slot:
         try:
-            admission.release(tenant_id, call_id)
+            already_ours = admission.holds(tenant_id, call_id)
         except Exception:
-            pass
-        return False, None
-    return True, "created"
+            already_ours = False
+        if not already_ours:
+            # The tenant is at its own call ceiling. A normal refusal, not an error.
+            return False, "limit"
+        # Same CallSid retried: its slot is already held, continue to platform admission.
+
+    # Platform layer: budget reservation, concurrency slot and durable call state.
+    try:
+        admitted, _err, outcome = db.try_acquire_call_slot(call_record)
+    except Exception as exc:
+        log_ops_failure("tenant platform admission", exc)
+        admitted, outcome = False, None
+    if not admitted:
+        if took_tenant_slot:
+            try:
+                admission.release(tenant_id, call_id)
+            except Exception:
+                pass
+        return False, outcome
+    return True, outcome
+
+
+USAGE_PENDING_KEY = "apex:usage_pending"
+USAGE_RETRY_WARN_ATTEMPTS = 20
+
+
+def _usage_period_for(call: Dict[str, Any]) -> str:
+    """Billing period (yyyymm) of the month the call started in."""
+    raw = str((call or {}).get("started_at") or "")
+    try:
+        moment = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        return moment.strftime("%Y%m")
+    except ValueError:
+        return datetime.now(timezone.utc).strftime("%Y%m")
+
+
+def _apply_pending_usage(service, entry: Dict[str, Any]) -> str:
+    return service.usage.record_call_once(
+        entry["tenant_id"], entry["call_id"], int(entry["seconds"]),
+        source=entry["source"], period=entry.get("period"))
+
+
+def finalize_tenant_call(call: Optional[Dict[str, Any]], duration: int, source: str = "carrier") -> None:
+    """Meter a settled tenant call against its plan and free the tenant's slot.
+
+    Safe to run more than once for the same call. Usage is keyed by call id, so a replayed
+    callback is a no-op, and a later carrier duration corrects an earlier provisional one.
+    The intent is written to a durable retry list before the write is attempted, so a
+    crash or a failing store cannot lose billable usage: reconcile_pending_usage() retries
+    it from the maintenance cycle.
+    """
+    tenant_id = (call or {}).get("tenant_id")
+    if not tenant_id or tenancy_service is None:
+        return
+    call_id = call["id"]
+    service = get_tenancy()
+    entry = {
+        "tenant_id": tenant_id, "call_id": call_id, "seconds": int(duration),
+        "source": "carrier" if source == "carrier" else "provisional",
+        "period": _usage_period_for(call), "attempts": 0,
+    }
+    client = getattr(service, "client", None)
+    queued = False
+    if client is not None:
+        try:
+            # A carrier figure replaces a provisional one that is still waiting for retry.
+            field = f"{call_id}"
+            existing = client.hget(USAGE_PENDING_KEY, field)
+            if not existing or entry["source"] == "carrier" or json.loads(existing).get("source") != "carrier":
+                client.hset(USAGE_PENDING_KEY, field, json.dumps(entry))
+            queued = True
+        except Exception as exc:
+            log_ops_failure("tenant usage queue", exc)
+    try:
+        _apply_pending_usage(service, entry)
+        if queued:
+            client.hdel(USAGE_PENDING_KEY, f"{call_id}")
+    except Exception as exc:
+        log_ops_failure("tenant usage metering", exc)
+        db.note_ops_error("tenant_usage_not_recorded")
+    try:
+        if client is not None:
+            from tenancy import CallAdmission
+            CallAdmission(client, service.usage,
+                          max_concurrent=tenant_concurrency_limit(tenant_id)).release(tenant_id, call_id)
+    except Exception as exc:
+        log_ops_failure("tenant slot release", exc)
+
+
+def reconcile_pending_usage(limit: int = 200) -> Dict[str, int]:
+    """Retry usage writes that failed at settlement. Returns counts, never raises."""
+    result = {"pending": 0, "recovered": 0}
+    service = tenancy_service
+    client = getattr(service, "client", None) if service is not None else None
+    if client is None:
+        return result
+    try:
+        queued = client.hgetall(USAGE_PENDING_KEY)
+    except Exception as exc:
+        log_ops_failure("tenant usage queue read", exc)
+        return result
+    for field, raw in list(queued.items())[:limit]:
+        try:
+            entry = json.loads(raw)
+            _apply_pending_usage(service, entry)
+            client.hdel(USAGE_PENDING_KEY, field)
+            result["recovered"] += 1
+        except Exception as exc:
+            result["pending"] += 1
+            try:
+                entry = json.loads(raw)
+                entry["attempts"] = int(entry.get("attempts", 0)) + 1
+                client.hset(USAGE_PENDING_KEY, field, json.dumps(entry))
+                if entry["attempts"] == USAGE_RETRY_WARN_ATTEMPTS:
+                    db.note_ops_error("tenant_usage_stuck")
+            except Exception:
+                pass
+            log_ops_failure("tenant usage retry", exc)
+    return result
 
 
 def release_call_slot_safely(call_id: str, expected_total_cost: float) -> bool:
@@ -191,6 +327,11 @@ def remember_caller_message(call_id: str) -> None:
     """Keep the caller's own words when the model never emitted a structured message.
 
     This is the voicemail path. Audio recording stays off; only the transcript is stored.
+
+    The message is written to the tenant's own store as well as the call record. Storing it
+    only on the call record left the tenant dashboard empty while the call said
+    "recorded_for_followup", so staff saw a follow-up flag with nothing behind it. If the
+    tenant write fails the call is flagged `capture_failed` rather than claiming success.
     """
     try:
         call = db.get_call(call_id)
@@ -209,8 +350,45 @@ def remember_caller_message(call_id: str) -> None:
             "extracted_data": extracted,
             "outcome_status": "recorded_for_followup",
         })
+        persist_voicemail_to_tenant(call, call_id, message)
     except (RuntimeError, OSError, sqlite3.Error, ValueError, TypeError):
         db.note_ops_error("voicemail_capture_failed")
+
+
+def persist_voicemail_to_tenant(call: Dict[str, Any], call_id: str, message: Dict[str, Any]) -> bool:
+    """Write the voicemail into the owning tenant's message store.
+
+    Single-tenant deployments have no tenant and keep the call-record behaviour. A tenant
+    call must have a row staff can see; if the write fails the call is marked
+    `capture_failed` so the dashboard does not imply a message that is not there.
+    """
+    tenant_id = (call or {}).get("tenant_id")
+    if not tenant_id:
+        return True
+    service = get_tenancy()
+    if service is None:
+        return True
+    try:
+        from tenancy import MessageRecord
+        record = MessageRecord(
+            id=_capture_id("msg_voicemail", call_id, "voicemail", message),
+            tenant_id=tenant_id,
+            call_id=call_id,
+            caller_name=str(message.get("caller_name") or "")[:200],
+            callback_number=str(message.get("callback_number") or "")[:40],
+            reason=str(message.get("reason") or "")[:2000],
+            preferred_time=str(message.get("preferred_contact_time") or "")[:200],
+        )
+        service.store.put_record("messages", record)
+    except Exception as exc:
+        log_ops_failure("voicemail tenant capture", exc)
+        db.note_ops_error("voicemail_tenant_capture_failed")
+        try:
+            db.update_call(call_id, {"outcome_status": "capture_failed"})
+        except Exception:
+            pass
+        return False
+    return True
 
 
 def voicemail_from_transcripts(call: Dict[str, Any], transcripts: List[Dict[str, Any]]) -> Optional[Dict[str, str]]:
@@ -280,6 +458,10 @@ def apply_call_settlement(call_id: str, duration: int, source: str, carrier_stat
     if not ok or not outcome:
         raise RuntimeError(err or "Call settlement unavailable")
     call = db.get_call(call_id)
+    if call:
+        # Usage is metered on first settlement, corrected when a carrier figure replaces an
+        # estimate, and re-checked on replays (idempotent) in case an earlier write was lost.
+        finalize_tenant_call(call, int(duration), source=source)
     if outcome == "already_released" or not call:
         return outcome
     reservation = db.get_reservation(call_id) or {}
@@ -296,6 +478,9 @@ def apply_call_settlement(call_id: str, duration: int, source: str, carrier_stat
     settlement_outcome = "recorded_for_followup" if captured else (
         "settled" if authoritative == "carrier" else "stale_unsettled"
     )
+    if not captured and call.get("outcome_status") == "capture_failed":
+        # The caller asked for something that was never saved. Staff must still see it.
+        settlement_outcome = "capture_failed"
     db.update_call(call_id, {
         "status": status,
         "duration_seconds": int(duration),
@@ -325,8 +510,7 @@ def sweep_stale_reservations(manual_call_id: Optional[str] = None) -> List[Dict[
     if manual_call_id:
         call_ids.append(manual_call_id)
     else:
-        holder = db._upstash_cmd(["GET", db.ACTIVE_CALL_KEY])
-        if isinstance(holder, str) and holder:
+        for holder in db.active_slot_ids():
             call_ids.append(holder)
         recent = db._upstash_cmd(["ZREVRANGE", "apex:recent_calls", "0", "49"])
         if isinstance(recent, list):
@@ -477,24 +661,42 @@ def build_tenant_prompt(context) -> str:
     return " ".join(lines)
 
 
-def persist_tenant_capture(context, call_id: str, tool: Dict[str, Any], from_number: str) -> None:
+def _capture_id(prefix: str, call_id: str, name: str, params: Dict[str, Any]) -> str:
+    """Stable id for one capture inside one call.
+
+    The id is derived from the call, the tool and the exact details, so two different
+    requests in one call get two rows, while a carrier retry of the same turn (same
+    details) reuses its row instead of adding a duplicate.
+    """
+    digest = hashlib.sha256(
+        json.dumps([call_id, name, params], sort_keys=True, default=str).encode("utf-8")
+    ).hexdigest()[:20]
+    return f"{prefix}_{digest}"
+
+
+def persist_tenant_capture(context, call_id: str, tool: Dict[str, Any], from_number: str) -> bool:
     """Store a tenant-owned message or appointment request from a tool call.
 
     The record is written into the tenant's own store, so it appears only in that
     business's dashboard and export. Nothing is sent to staff and nothing is
     confirmed to the caller.
+
+    Returns True only when the record is stored (or the tool needs no record). A False
+    result means the caller must not be told the details were saved.
     """
     service = get_tenancy()
     if service is None:
-        return
+        return False
     name = tool.get("tool")
     params = tool.get("parameters") or {}
+    if not isinstance(params, dict):
+        params = {}
     store = service.store
     try:
         if name in ("save_receptionist_message", "take_message"):
             from tenancy import MessageRecord
             record = MessageRecord(
-                id=f"msg_{call_id[-16:]}",
+                id=_capture_id("msg", call_id, name, params),
                 tenant_id=context.id,
                 call_id=call_id,
                 caller_name=str(params.get("caller_name") or "")[:200],
@@ -506,7 +708,7 @@ def persist_tenant_capture(context, call_id: str, tool: Dict[str, Any], from_num
         elif name in ("request_appointment", "book_appointment"):
             from tenancy import AppointmentRecord
             record = AppointmentRecord(
-                id=f"appt_{call_id[-16:]}",
+                id=_capture_id("appt", call_id, name, params),
                 tenant_id=context.id,
                 call_id=call_id,
                 contact_name=str(params.get("caller_name") or "")[:200],
@@ -520,7 +722,7 @@ def persist_tenant_capture(context, call_id: str, tool: Dict[str, Any], from_num
         elif name in ("request_human_handoff", "transfer_to_human"):
             from tenancy import MessageRecord
             record = MessageRecord(
-                id=f"msg_handoff_{call_id[-12:]}",
+                id=_capture_id("msg_handoff", call_id, name, params),
                 tenant_id=context.id,
                 call_id=call_id,
                 caller_name=str(params.get("caller_name") or "")[:200],
@@ -529,9 +731,19 @@ def persist_tenant_capture(context, call_id: str, tool: Dict[str, Any], from_num
                 preferred_time="",
             )
             store.put_record("messages", record)
+        else:
+            return True
     except Exception as exc:
         log_ops_failure("tenant capture", exc)
         db.note_ops_error("tenant_capture_failed")
+        return False
+    return True
+
+
+CAPTURE_FAILED_REPLY = (
+    "I'm sorry, I wasn't able to save that just now, so please don't count on it being "
+    "recorded. Could you call back in a few minutes, or try again?"
+)
 
 
 def build_conversation_history(transcripts: List[Dict[str, Any]]) -> List[Dict[str, str]]:
@@ -669,7 +881,13 @@ def handle_signalwire_inbound_or_connect(
         "provider": "signalwire",
         "status": "in-progress",
         "goal": "Answer incoming call",
-        "dynamic_vars_applied": {"user_name": "Josh Stebs", "caller_number": from_number},
+        # Tenant calls never carry an owner's personal name. The single-business line reads its
+        # owner name from configuration instead of a literal in code.
+        "dynamic_vars_applied": (
+            {"business_name": tenant_context.business_name(), "caller_number": from_number}
+            if tenant_context is not None
+            else {"user_name": settings.RECEPTIONIST_OWNER_NAME, "caller_number": from_number}
+        ),
         "duration_seconds": 0,
         "started_at": datetime.utcnow().isoformat()
     }
@@ -745,8 +963,7 @@ def handle_signalwire_gather_turn(
     if db.uses_shared_state():
         if db._upstash_cmd(["EXISTS", db.CALL_PAUSE_KEY]):
             return telephony.build_signalwire_cxml_hangup("This line is temporarily unavailable. Goodbye.")
-        holder = db._upstash_cmd(["GET", db.ACTIVE_CALL_KEY])
-        if holder != call_id or call.get("status") != "in-progress":
+        if not db.slot_holder_matches(call_id) or call.get("status") != "in-progress":
             return telephony.build_signalwire_cxml_hangup("This call session has ended. Goodbye.")
 
     # The tenant for this turn comes from the stored call, never from the
@@ -810,17 +1027,27 @@ def handle_signalwire_gather_turn(
 
     reply_text = ai_result["text"]
     detected_tool = ai_result.get("tool_call")
+    # A tenant capture must reach the tenant's store before anything says it did. When
+    # the write fails the caller hears a plain failure instead of the model's "noted".
+    capture_failed = False
+    if detected_tool and tenant_record is not None:
+        capture_failed = not persist_tenant_capture(tenant_record, call_id, detected_tool, from_number)
+        if capture_failed:
+            reply_text = CAPTURE_FAILED_REPLY
     db.add_transcript_message(call_id, "assistant", reply_text, latency_ms=ai_result["latency_ms"])
 
     extracted = call.get("extracted_data", {})
-    if detected_tool:
+    if detected_tool and capture_failed:
+        db.update_call(call_id, {"outcome_status": "capture_failed"})
+        db.add_transcript_message(
+            call_id, "tool", f"Capture FAILED, nothing was saved: {detected_tool.get('tool')}"
+        )
+    elif detected_tool:
         extracted[detected_tool.get("tool", "unnamed_tool")] = detected_tool.get("parameters", {})
         db.update_call(call_id, {"extracted_data": extracted, "outcome_status": "recorded_for_followup"})
         db.add_transcript_message(
             call_id, "tool", f"Details captured: {detected_tool.get('tool')} {json.dumps(detected_tool.get('parameters', {}))}"
         )
-        if tenant_record is not None:
-            persist_tenant_capture(tenant_record, call_id, detected_tool, from_number)
 
     cost_info = VoiceEngine.calculate_call_cost(new_duration, provider="signalwire")
     db.update_call(call_id, {
@@ -937,6 +1164,36 @@ def redis_configured() -> bool:
     return bool(settings.UPSTASH_REDIS_REST_URL and settings.UPSTASH_REDIS_REST_TOKEN)
 
 
+def _usage_backlog() -> Dict[str, Any]:
+    """Unmetered-call backlog for the dashboard.
+
+    `usage_pending` is the count of settled calls whose usage write has not landed
+    yet; `tenant_usage_stuck` is set when any entry has passed the retry warning
+    threshold. Both are operational signals: a non-zero backlog means a tenant's
+    plan figure is temporarily behind its real usage.
+    """
+    report = {"usage_pending": 0, "tenant_usage_stuck": False}
+    service = tenancy_service
+    client = getattr(service, "client", None) if service is not None else None
+    if client is None:
+        return report
+    try:
+        queued = client.hgetall(USAGE_PENDING_KEY)
+    except Exception:
+        return report
+    report["usage_pending"] = len(queued or {})
+    stuck = False
+    for raw in (queued or {}).values():
+        try:
+            if int(json.loads(raw).get("attempts", 0)) >= USAGE_RETRY_WARN_ATTEMPTS:
+                stuck = True
+                break
+        except (TypeError, ValueError, json.JSONDecodeError):
+            continue
+    report["tenant_usage_stuck"] = stuck
+    return report
+
+
 def build_operations_dashboard() -> Dict[str, Any]:
     """Admin-only operations snapshot. Spend is the app estimate, not a carrier invoice."""
     reserve, reserve_error = db._call_reserve_usd()
@@ -1005,6 +1262,7 @@ def build_operations_dashboard() -> Dict[str, Any]:
 
 
 def _dashboard_payload(reserve, reserve_error, spend, paused, scheduler, live, recent, stale_unsettled, messages, errors, notices, unavailable) -> Dict[str, Any]:
+    measurement = _usage_backlog()
     return {
         "environment": settings.APEX_ENVIRONMENT,
         "staging": settings.STAGING,
@@ -1025,6 +1283,8 @@ def _dashboard_payload(reserve, reserve_error, spend, paused, scheduler, live, r
         "stale_unsettled": stale_unsettled,
         "messages": messages,
         "errors": errors,
+        "usagePending": measurement.get("usage_pending", 0),
+        "tenantUsageStuck": measurement.get("tenant_usage_stuck", False),
         "notices": notices,
         "unavailable": unavailable,
     }
@@ -1250,14 +1510,7 @@ def next_watchdog_delay(remaining_seconds, idle_interval, active_interval) -> fl
     return max(float(active_interval), min(float(idle_interval), remaining / 4.0))
 
 
-def active_call_remaining_seconds() -> Optional[float]:
-    """Seconds until the active call hits its cap, or None when idle."""
-    try:
-        holder = db._upstash_cmd(["GET", db.ACTIVE_CALL_KEY])
-    except Exception:
-        return None
-    if not holder or not isinstance(holder, str):
-        return None
+def _call_remaining_seconds(holder: str) -> Optional[float]:
     call = db.get_call(holder)
     if not call or call.get("status") not in ("in-progress", "ending"):
         return None
@@ -1270,6 +1523,16 @@ def active_call_remaining_seconds() -> Optional[float]:
         started = started.replace(tzinfo=timezone.utc)
     elapsed = max(0.0, (datetime.now(timezone.utc) - started).total_seconds())
     return max(0.0, settings.MAX_CALL_DURATION_SECONDS - elapsed)
+
+
+def active_call_remaining_seconds() -> Optional[float]:
+    """Seconds until the soonest active call hits its cap, or None when idle."""
+    try:
+        holders = db.active_slot_ids()
+    except Exception:
+        return None
+    remaining = [r for r in (_call_remaining_seconds(h) for h in holders) if r is not None]
+    return min(remaining) if remaining else None
 
 
 def _watchdog_loop(stop_event, cycle) -> None:
@@ -1646,7 +1909,7 @@ try:
                 raise HTTPException(status_code=400, detail="Only inbound SignalWire calls can be terminated")
             if c.get("status") not in ("in-progress", "ending"):
                 raise HTTPException(status_code=409, detail="Call is no longer active")
-            if db._upstash_cmd(["GET", db.ACTIVE_CALL_KEY]) != call_id:
+            if not db.slot_holder_matches(call_id):
                 raise HTTPException(status_code=409, detail="Call no longer owns the active slot")
             remember_caller_message(call_id)
             try:
@@ -1855,20 +2118,25 @@ try:
         Shared by the scheduler endpoint and the in-process watchdog so both use
         identical logic. Callers must have verified that shared state exists.
         """
-        # Preserve any legacy leased slot before it expires while a call is active.
-        call_id, paused = db._upstash_cmd([
-            "EVAL",
-            "local id = redis.call('GET', KEYS[1]); if id then redis.call('PERSIST', KEYS[1]) end; "
-            "return {id or false, redis.call('EXISTS', KEYS[2])}",
-            "2", db.ACTIVE_CALL_KEY, db.CALL_PAUSE_KEY
-        ])
+        if db.multi_slot_mode():
+            paused = db._upstash_cmd(["EXISTS", db.CALL_PAUSE_KEY])
+            call_ids = db.active_slot_ids()
+        else:
+            # Preserve any legacy leased slot before it expires while a call is active.
+            call_id, paused = db._upstash_cmd([
+                "EVAL",
+                "local id = redis.call('GET', KEYS[1]); if id then redis.call('PERSIST', KEYS[1]) end; "
+                "return {id or false, redis.call('EXISTS', KEYS[2])}",
+                "2", db.ACTIVE_CALL_KEY, db.CALL_PAUSE_KEY
+            ])
+            call_ids = [call_id] if call_id else []
         requested = False
-        if call_id:
+        for call_id in call_ids:
             call = db.get_call(call_id)
             recoverable = ("in-progress", "ending", "stale_unsettled")
             if not call or call.get("status") not in recoverable:
                 # A terminal callback can be between recording state and settling the slot.
-                if db._upstash_cmd(["GET", db.ACTIVE_CALL_KEY]) == call_id:
+                if db.slot_holder_matches(call_id):
                     raise RuntimeError("Active call settlement pending")
             else:
                 started = datetime.fromisoformat(call["started_at"].replace("Z", "+00:00"))
@@ -1876,22 +2144,27 @@ try:
                     started = started.replace(tzinfo=timezone.utc)
                 seconds = max(0, (datetime.now(timezone.utc) - started).total_seconds())
                 past_grace = seconds >= settings.MAX_CALL_DURATION_SECONDS + settings.STALE_SETTLEMENT_GRACE_SECONDS
-                still_holding = db._upstash_cmd(["GET", db.ACTIVE_CALL_KEY]) == call_id
+                still_holding = db.slot_holder_matches(call_id)
                 # Past the grace window, accounting recovery does not depend on the carrier.
                 if still_holding and not past_grace and (paused or seconds >= settings.MAX_CALL_DURATION_SECONDS):
-                    requested = telephony.terminate_signalwire_call(call_id)
-                    if not requested:
+                    if not telephony.terminate_signalwire_call(call_id):
                         raise RuntimeError("Carrier rejected termination")
+                    requested = True
         stale = sweep_stale_reservations()
         stale_settled = sum(1 for item in stale if item.get("outcome") == "released")
+        usage_retry = reconcile_pending_usage()
         if db._upstash_cmd(["SET", db.SCHEDULER_KEY, "1", "EX", "180"]) != "OK":
             raise RuntimeError("Could not verify scheduler heartbeat")
-        return {
+        report = {
             "checked": True,
-            "active": bool(call_id),
+            "active": bool(call_ids),
             "termination_requested": requested,
             "stale_settled": stale_settled,
         }
+        if usage_retry["pending"]:
+            # Only present while a tenant usage write is still waiting for retry.
+            report["usage_pending"] = usage_retry["pending"]
+        return report
 
     @app.post("/api/maintenance/enforce-call-duration")
     def enforce_call_duration(request: Request):

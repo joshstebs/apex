@@ -27,4 +27,12 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
     CMD python -c "import urllib.request,sys; \
 sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=4).status == 200 else 1)"
 
-CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8000", "--proxy-headers", "--forwarded-allow-ips", "*"]
+# Trusted proxy: only these peers may set X-Forwarded-For / X-Forwarded-Host /
+# X-Forwarded-Proto. Those headers feed the public URL used to verify SignalWire
+# webhook signatures and the client address used by the login throttle, so a
+# wildcard would let any caller reach either. The default is the container's own
+# loopback peers; the publish is bound to 127.0.0.1 on the host so the tunnel is the
+# only path in. Override with APEX_FORWARDED_ALLOW_IPS when the proxy is remote.
+ENV APEX_FORWARDED_ALLOW_IPS="127.0.0.1"
+
+CMD ["sh", "-c", "exec uvicorn app:app --host 0.0.0.0 --port 8000 --proxy-headers --forwarded-allow-ips \"${APEX_FORWARDED_ALLOW_IPS:-127.0.0.1}\""]
