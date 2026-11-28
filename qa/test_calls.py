@@ -1,15 +1,18 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
+import tempfile
 import time
 from unittest.mock import patch
 from xml.etree import ElementTree
 
 import pytest
 
+from database import Database
 from qa.call_harness import (
     ADMIN, APPOINTMENT_REQUEST_REPLY, CALLER, DID, MOCK_MP3, OPERATIONS,
     SCHEDULER, SIGNING_KEY, simulate,
@@ -279,3 +282,156 @@ def test_emergency_and_handoff_in_offline_call_contract(call):
         assert turn.findtext("Gather/Say") == safe_reply
         assert turn.find(".//Dial") is None
     assert call.actions == ["llm", "llm"]
+
+
+def test_voicemail_is_captured_without_a_model_tool_call(call):
+    """The caller's own words survive a hangup when the model never emits a tool.
+
+    Ported from test_mocked_call_flow.py so the assertion is not lost when the
+    standalone script is retired.
+    """
+    assert xml(call.inbound(SID)).find("Gather") is not None
+    call.model_reply = "I can take a message for the team to review."
+    assert xml(call.turn(SID, "The shipment is at the side door.")).find("Gather") is not None
+    assert call.end(SID, duration=45).status_code == 200
+
+    stored = call.module.db.get_call(SID)
+    message = stored["extracted_data"]["save_receptionist_message"]
+    assert message["capture"] == "voicemail"
+    assert "side door" in message["reason"]
+    assert message["callback_number"] == CALLER
+    assert stored["outcome_status"] == "recorded_for_followup"
+    assert stored["duration_seconds"] == 45
+
+
+def test_cost_estimator_rejects_invalid_parameters(call):
+    """Ported from test_audio_retries.py and test_security_regressions.py."""
+    route = "/api/cost/calculate"
+    assert call.client.get(route).status_code == 401
+    assert call.client.get(route, headers=bearer(OPERATIONS)).status_code == 401
+    for params in (
+        {"calls_count": -1},
+        {"duration_seconds": 0},
+        {"duration_seconds": 7201},
+        {"provider": "unsupported-carrier"},
+        {"calls_count": 10001},
+    ):
+        response = call.client.get(route, headers=bearer(ADMIN), params=params)
+        assert response.status_code == 422, (params, response.text)
+    assert call.client.get(route, headers=bearer(ADMIN), params={"calls_count": 10}).status_code == 200
+    assert not call.actions
+
+
+def test_tool_json_is_stripped_from_speech_and_history(call):
+    """Ported from test_mocked_call_flow.py: the caller must never hear tool JSON,
+    and raw tool events must not be fed back to the model as conversation."""
+    call.model_reply = (
+        "I have the message for the team.\n```json\n"
+        '{"tool":"save_receptionist_message","parameters":{"caller_name":"Sam",'
+        '"callback_number":"+12025550101","reason":"Dock question","preferred_contact_time":"morning"}}\n```'
+    )
+    assert xml(call.inbound(SID)).find("Gather") is not None
+    spoken = call.turn(SID, "This is Sam. Please call me about the dock.")
+    assert "```" not in spoken.text
+    speech_text = spoken.text
+    assert "save_receptionist_message" not in speech_text
+    assert "Dock question" not in speech_text
+
+    stored = call.module.db.get_call(SID)
+    assert stored["extracted_data"]["save_receptionist_message"]["caller_name"] == "Sam"
+    assert stored["outcome_status"] == "recorded_for_followup"
+
+    history = call.model_requests[-1]
+    assert all("Details captured" not in turn["content"] for turn in history)
+    assert all(turn["role"] in ("assistant", "user", "system") for turn in history)
+    assert any("Harbour" in turn["content"] or turn["content"].startswith("Thank you for calling")
+               for turn in history)
+
+    assert call.end(SID).status_code == 200
+    messages = call.module.db.list_receptionist_messages()
+    assert messages[0]["message"]["caller_name"] == "Sam"
+
+
+def test_captured_message_survives_carrier_settlement(call):
+    """outcome_status must keep advertising follow-up work after the call settles."""
+    call.model_reply = (
+        "Taking that down.\n```json\n"
+        '{"tool":"save_receptionist_message","parameters":{"caller_name":"Ada",'
+        '"callback_number":"+12025550101","reason":"Quote please","preferred_contact_time":"any"}}\n```'
+    )
+    assert xml(call.inbound(SID)).find("Gather") is not None
+    assert xml(call.turn(SID, "Could you send a quote?")).find("Gather") is not None
+    assert call.end(SID, duration=30).status_code == 200
+
+    stored = call.module.db.get_call(SID)
+    assert stored["status"] == "completed"
+    assert stored["outcome_status"] == "recorded_for_followup"
+    assert stored["extracted_data"]["save_receptionist_message"]["reason"] == "Quote please"
+
+
+def test_local_terminate_settles_without_contacting_a_carrier(call):
+    """Ported from test_mocked_call_flow.py: a local SQLite deployment completes
+    the call itself, so it must not make a carrier request."""
+    assert xml(call.inbound(SID)).find("Gather") is not None
+    with patch.object(call.module.telephony, "terminate_signalwire_call") as terminate:
+        response = call.client.post(f"/api/calls/{SID}/terminate", headers=bearer(ADMIN))
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["success"] is True
+    assert "cost_breakdown" in body
+    assert body["budget_reconciled"] is True
+    terminate.assert_not_called()
+    assert call.module.db.get_call(SID)["status"] == "completed"
+
+
+def test_hosted_terminate_only_requests_carrier_hangup(tmp_path, redis_command):
+    """A hosted deployment cannot claim completion; it reports a carrier request."""
+    with simulate(tmp_path, hosted=True) as call:
+        db = call.module.db
+        with patch.object(db, "_upstash_cmd", side_effect=redis_command):
+            redis_command(["SET", db.SCHEDULER_KEY, "1", "EX", "180"])
+            assert xml(call.inbound(SID)).find("Gather") is not None
+            with patch.object(call.module.telephony, "terminate_signalwire_call", return_value=True) as terminate:
+                response = call.client.post(f"/api/calls/{SID}/terminate", headers=bearer(ADMIN))
+            assert response.status_code == 200, response.text
+            assert response.json()["termination_requested"] is True
+            terminate.assert_called_once_with(SID)
+            # The carrier callback owns the final state; nothing was faked as completed.
+            assert call.module.db.get_call(SID)["status"] == "in-progress"
+
+
+def test_sqlite_keeps_synchronous_durability():
+    """Ported from test_safe_fallbacks.py: local durability must not be traded for speed."""
+    directory = tempfile.mkdtemp()
+    try:
+        database = Database(os.path.join(directory, "durability.db"))
+        with database.get_connection() as connection:
+            assert connection.execute("PRAGMA synchronous").fetchone()[0] >= 1
+            assert connection.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
+    finally:
+        shutil.rmtree(directory, ignore_errors=True)
+
+
+def test_durable_state_creation_fails_closed():
+    """Ported from test_safe_fallbacks.py: a rejected SET NX must raise, not proceed."""
+    from config import settings
+    database = object.__new__(Database)
+    with patch.object(database, "_upstash_cmd", return_value=None), \
+         patch.object(settings, "UPSTASH_REDIS_REST_URL", "https://qa-redis.invalid"), \
+         patch.object(settings, "UPSTASH_REDIS_REST_TOKEN", "synthetic"):
+        try:
+            database.save_durable_call_state(SID, {"call": {"id": SID}, "transcripts": []})
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("A rejected durable-state write must fail closed")
+
+
+def test_production_forces_webhook_signature_enforcement():
+    """Ported from test_safe_fallbacks.py: an insecure override must be ignored on a hosted runtime."""
+    with patch.dict(os.environ, {"VERCEL": "1", "ENFORCE_WEBHOOK_SIGNATURE": "false"}, clear=False):
+        from config import AppSettings
+        assert AppSettings().ENFORCE_WEBHOOK_SIGNATURE is True
+    with patch.dict(os.environ, {"CLOUDFLARE_WORKERS": "1", "ENFORCE_WEBHOOK_SIGNATURE": "false"}, clear=False):
+        from config import AppSettings
+        assert AppSettings().ENFORCE_WEBHOOK_SIGNATURE is True
