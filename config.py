@@ -107,6 +107,13 @@ class AppSettings:
         except (TypeError, ValueError):
             interval = 60
         self.MAINTENANCE_INTERVAL_SECONDS: int = max(15, min(interval, 300))
+        # While a call approaches its cap the watchdog polls faster, which bounds
+        # the overshoot to a few seconds instead of a full interval.
+        try:
+            active_interval = int(os.getenv("MAINTENANCE_ACTIVE_INTERVAL_SECONDS", "5"))
+        except (TypeError, ValueError):
+            active_interval = 5
+        self.MAINTENANCE_ACTIVE_INTERVAL_SECONDS: int = max(1, min(active_interval, 60))
         self.AUTO_MAINTENANCE: bool = (
             os.getenv("AUTO_MAINTENANCE", "true" if is_hosted_runtime() and not is_serverless_runtime() else "false")
             .strip().lower() in ("1", "true", "yes")
