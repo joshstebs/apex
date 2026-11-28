@@ -26,7 +26,8 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y redis-server redis-tools
       - run: python -m compileall -q app.py config.py database.py telephony.py voice_engine.py api qa
       - run: python -m qa.run_legacy
-      - run: python -m pytest -q qa/test_calls.py qa/test_legacy_runner.py qa/test_tenant_contract.py --junitxml=call-checks.xml
+      - run: python -m pytest -q qa/test_calls.py qa/test_legacy_runner.py --junitxml=call-checks.xml
+      - run: python -m pytest -q qa/test_tenant_contract.py --tenant-fixture-plugin --junitxml=tenancy-checks.xml
       - run: python -m qa.benchmark --check --output offline-benchmark.json
       - uses: actions/upload-artifact@v4
         if: always()
@@ -34,6 +35,7 @@ jobs:
           name: offline-call-results
           path: |
             call-checks.xml
+            tenancy-checks.xml
             offline-benchmark.json
           if-no-files-found: ignore
 

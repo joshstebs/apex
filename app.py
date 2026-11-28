@@ -27,9 +27,113 @@ from database import Database
 from voice_engine import VoiceEngine
 from telephony import TelephonyGateway
 
+# Tenancy is optional: if the package is absent the application runs single-tenant.
+try:
+    import tenancy_bridge
+    from tenancy.errors import TenancyError as _TenancyError
+    from tenancy.errors import UnknownNumber as _UnknownNumber
+    from tenancy.errors import TenantNotActive as _TenantNotActive
+    from tenancy.errors import NotFound as _TenantNotFound
+    from tenancy.errors import Conflict as _TenantConflict
+    from tenancy.errors import ValidationFailed as _TenantValidationFailed
+    from tenancy.errors import PermissionDenied as _TenantPermissionDenied
+    from tenancy.errors import AuthenticationFailed as _TenantAuthFailed
+    from tenancy.errors import PlanLimitReached as _TenantPlanLimit
+except ImportError:  # pragma: no cover - single-tenant deployments
+    tenancy_bridge = None
+    _TenancyError = _UnknownNumber = _TenantNotActive = Exception
+    _TenantNotFound = _TenantConflict = _TenantValidationFailed = Exception
+    _TenantPermissionDenied = _TenantAuthFailed = _TenantPlanLimit = Exception
+
+tenancy_service = None
+tenancy_error = _TenancyError
+tenancy_unavailable = (_UnknownNumber, _TenantNotActive)
+
 db = Database(settings.DB_PATH)
 voice_engine = VoiceEngine()
 telephony = TelephonyGateway()
+
+
+def get_tenancy():
+    """Return the tenancy service, building it on first use.
+
+    Built lazily so tests and the CLI can set configuration before the store is
+    opened, and so a deployment without the package still runs.
+    """
+    global tenancy_service
+    if tenancy_bridge is None:
+        return None
+    if tenancy_service is None:
+        try:
+            tenancy_service = tenancy_bridge.single_service()
+        except Exception as exc:
+            log_ops_failure("tenancy startup", exc)
+            tenancy_service = None
+    return tenancy_service
+
+
+def admit_tenant_call(context, call_record: Dict[str, Any]):
+    """Admit a call into one tenant's slot and budget.
+
+    Two ceilings apply: the tenant's own single-call lock and plan limit, and the
+    platform-wide concurrency ceiling sized to provider account capacity. A
+    tenant holding its slot can never block another tenant, but the platform
+    ceiling still protects the carrier account.
+
+    Returns (admitted, outcome) with outcome "created", "replay",
+    "duplicate" or "limit".
+    """
+    tenant_id = context.id
+    call_id = call_record["id"]
+
+    # Platform ceiling: count active slots across all tenants.
+    try:
+        active = db.count_active_calls()
+    except Exception:
+        return False, None
+    if active >= settings.MAX_CONCURRENT_CALLS and not db.get_call(call_id):
+        # Still allow a replay of a call that already owns a slot.
+        holder = None
+        try:
+            holder = db._upstash_cmd(["GET", db.ACTIVE_CALL_KEY])
+        except Exception:
+            holder = None
+        if holder != call_id:
+            return False, "limit"
+
+    # Per-tenant admission through the published tenancy package.
+    client = getattr(get_tenancy(), "client", None)
+    if client is None:
+        # Without shared state a tenant call cannot be admitted safely.
+        return False, None
+    from tenancy import CallAdmission
+    admission = CallAdmission(
+        client,
+        get_tenancy().usage,
+        lock_ttl_seconds=settings.MAX_CALL_DURATION_SECONDS + 60,
+    )
+    if not admission.try_admit(tenant_id, call_id):
+        # Distinguish "slot busy" from "plan exhausted" for a supportable answer.
+        if get_tenancy().usage.is_hard_stopped(tenant_id):
+            return False, "limit"
+        existing = db.get_call(call_id)
+        if existing is not None:
+            return True, "replay"
+        return False, None
+
+    # The tenant slot is held; persist the tenant-scoped call record.
+    try:
+        if db.get_call(call_id) is None:
+            db.create_call(call_record)
+        db.ensure_durable_call_state(call_id, {"call": call_record, "transcripts": []})
+    except Exception as exc:
+        log_ops_failure("tenant admission state", exc)
+        try:
+            admission.release(tenant_id, call_id)
+        except Exception:
+            pass
+        return False, None
+    return True, "created"
 
 
 def release_call_slot_safely(call_id: str, expected_total_cost: float) -> bool:
@@ -318,10 +422,32 @@ def handle_signalwire_inbound_or_connect(
     # Only accept incoming calls for the number configured by the operator.
     # This prevents another DID in the same account from being unintentionally answered.
     dialed = params.get("To", "")
-    if settings.REQUIRE_MATCHING_INBOUND_NUMBER and dialed != settings.SIGNALWIRE_PHONE_NUMBER:
+
+    # Multi-tenant routing. The dialed number is the only source of tenant
+    # identity; nothing from the callback body may select a tenant. An unknown
+    # or suspended number is refused before any billable work happens, and the
+    # refusal never reveals which business the number belongs to.
+    tenant_context = None
+    if tenancy_service is not None and tenancy_service.enabled:
+        try:
+            tenant_context = tenancy_service.resolve_call(dialed)
+        except tenancy_unavailable as exc:
+            db.note_ops_error("tenant_number_not_in_service")
+            print(f"[Apex] inbound rejected for an unassigned number: {exc.code}")
+            return telephony.build_signalwire_cxml_hangup(
+                "This number is not in service. Goodbye."
+            )
+        except tenancy_error as exc:
+            db.note_ops_error("tenant_unresolved")
+            print(f"[Apex] inbound rejected: {exc.code}")
+            return telephony.build_signalwire_cxml_hangup(
+                "This number is not in service. Goodbye."
+            )
+    elif settings.REQUIRE_MATCHING_INBOUND_NUMBER and dialed != settings.SIGNALWIRE_PHONE_NUMBER:
         return telephony.build_signalwire_cxml_hangup(
             "This line is not configured for the automated receptionist. Goodbye."
         )
+
     if not settings.RECEPTIONIST_ENABLED:
         return telephony.build_signalwire_cxml_hangup(
             "The automated receptionist is not yet available. Please contact the business directly."
@@ -346,9 +472,21 @@ def handle_signalwire_inbound_or_connect(
             "The receptionist is temporarily unavailable. Please contact the business directly."
         )
 
-    greeting = VoiceEngine.render_prompt(
-        ast["first_message"], {"business_name": settings.RECEPTIONIST_BUSINESS_NAME}
-    )
+    if tenant_context is not None:
+        # The tenant's own configuration supplies the greeting and voice. The
+        # global template is not consulted, so one business can never speak as
+        # another.
+        greeting = tenant_context.greeting()
+        if not greeting:
+            return telephony.build_signalwire_cxml_hangup(
+                "This business is not available right now. Goodbye."
+            )
+        voice_id = tenant_context.voice_id()
+    else:
+        greeting = VoiceEngine.render_prompt(
+            ast["first_message"], {"business_name": settings.RECEPTIONIST_BUSINESS_NAME}
+        )
+        voice_id = ast.get("voice_id")
 
     call_record = {
         "id": call_id,
@@ -362,17 +500,26 @@ def handle_signalwire_inbound_or_connect(
         "duration_seconds": 0,
         "started_at": datetime.utcnow().isoformat()
     }
+    if tenant_context is not None:
+        call_record["tenant_id"] = tenant_context.id
 
     # Atomic admission is the single source of truth for retries and concurrency.
-    try:
-        admitted, _err_msg, outcome = db.try_acquire_call_slot(call_record)
-    except RuntimeError:
-        admitted, outcome = False, None
+    if tenant_context is not None:
+        admitted, outcome = admit_tenant_call(tenant_context, call_record)
+    else:
+        try:
+            admitted, _err_msg, outcome = db.try_acquire_call_slot(call_record)
+        except RuntimeError:
+            admitted, outcome = False, None
     if not admitted:
         if outcome == "duplicate":
             # A completed CallSid must never be re-admitted as a fresh billable call.
             return telephony.build_signalwire_cxml_hangup(
                 "This call session has already ended. Goodbye."
+            )
+        if outcome == "limit":
+            return telephony.build_signalwire_cxml_hangup(
+                "This business has reached its usage limit. Please try again later."
             )
         return telephony.build_signalwire_cxml_hangup(
             "Sorry, this line is currently busy or has reached its usage limit. Please try again later."
@@ -381,7 +528,7 @@ def handle_signalwire_inbound_or_connect(
     replay = outcome == "replay"
     if not replay:
         db.add_transcript_message(call_id, "assistant", greeting, latency_ms=95)
-    clip_id = create_voice_clip(greeting, ast.get("voice_id"))
+    clip_id = create_voice_clip(greeting, voice_id)
 
     return telephony.build_signalwire_cxml_gather(
         call_id=call_id,
@@ -957,6 +1104,59 @@ try:
         if not token or not credentials or not hmac.compare_digest(credentials.credentials, token):
             raise HTTPException(status_code=401, detail="Administrator authentication required",
                                 headers={"WWW-Authenticate": "Bearer"})
+
+    if tenancy_bridge is not None:
+        try:
+            import tenant_api
+            app.include_router(tenant_api.build_router(
+                service=lambda: get_tenancy(),
+                get_service=lambda: get_tenancy(),
+                admin_dependency=require_admin,
+            ))
+
+            # Customer routes must always answer with {error: {code, message}},
+            # including framework-generated 404/405 responses. Without this a
+            # missing record leaks FastAPI's default {"detail": ...} shape and the
+            # contract's "absent" and "foreign" bodies differ.
+            from fastapi.exceptions import RequestValidationError
+            from starlette.exceptions import HTTPException as StarletteHTTPException
+
+            _STATUS_CODES = {
+                400: "validation_failed", 401: "unauthenticated", 403: "forbidden",
+                404: "not_found", 405: "method_not_allowed", 409: "conflict",
+                422: "validation_failed", 429: "rate_limited",
+            }
+
+            @app.exception_handler(StarletteHTTPException)
+            async def http_error_handler(request: Request, exc: StarletteHTTPException):
+                if not request.url.path.startswith(("/api/tenants", "/api/auth", "/api/platform")):
+                    return JSONResponse({"detail": exc.detail}, status_code=exc.status_code,
+                                        headers=getattr(exc, "headers", None))
+                detail = exc.detail
+                if isinstance(detail, dict) and "error" in detail:
+                    body = detail
+                else:
+                    code = _STATUS_CODES.get(exc.status_code, "error")
+                    body = {"error": {"code": code, "message": str(detail)}}
+                return JSONResponse(body, status_code=exc.status_code,
+                                    headers=getattr(exc, "headers", None))
+
+            @app.exception_handler(RequestValidationError)
+            async def validation_error_handler(request: Request, exc: RequestValidationError):
+                if not request.url.path.startswith(("/api/tenants", "/api/auth", "/api/platform")):
+                    return JSONResponse({"detail": exc.errors()}, status_code=422)
+                fields = {}
+                for item in exc.errors():
+                    location = [str(part) for part in item.get("loc", []) if part != "body"]
+                    if location:
+                        fields[".".join(location)] = str(item.get("msg", "invalid"))
+                return JSONResponse(
+                    {"error": {"code": "validation_failed",
+                               "message": "request body is invalid", "fields": fields}},
+                    status_code=422,
+                )
+        except Exception as exc:  # pragma: no cover - optional feature
+            log_ops_failure("tenant api mount", exc)
 
     @app.on_event("startup")
     def startup_event():
