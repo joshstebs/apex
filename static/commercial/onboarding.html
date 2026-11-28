@@ -103,7 +103,7 @@ fieldset{border:1px solid var(--border);border-radius:10px;padding:12px;margin:1
 <label for="speakingRate">Speaking pace</label><select id="speakingRate"><option value="normal">Normal</option><option value="slow">Slower</option><option value="fast">Faster</option></select>
 <label for="instructions">Business instructions and knowledge</label><textarea id="instructions" placeholder="Parking, policies, things the receptionist should never promise, and anything callers often ask. Do not enter passwords or sensitive personal information."></textarea>
 <h3>Review your configuration</h3><pre id="review" tabindex="0"></pre>
-<div class="notice"><strong>Important:</strong> Saving here stores the draft in this browser only. Connecting it to the live phone service is a backend step (POST /api/tenants/{id}/config, not yet live). Download or copy your configuration and share it with Harbour and Main for activation. No phone number is assigned by this page.</div>
+<div class="notice"><strong>Important:</strong> Saving here stores the draft in this browser only. Saving this to your live service is a separate signed-in step (PUT /api/tenants/{id}/config). Download or copy your configuration and share it with Harbour and Main for activation. No phone number is assigned by this page.</div>
 <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:14px">
 <button type="button" class="btn" id="downloadBtn">Download configuration (JSON)</button>
 <button type="button" class="btn secondary" id="copyBtn">Copy configuration</button>

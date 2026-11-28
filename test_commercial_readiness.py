@@ -113,7 +113,10 @@ class TestPages(unittest.TestCase):
             self.assertIn(field, html, field)
         self.assertIn("apex_business_config", html)
         self.assertIn("templates.json", html)
-        self.assertIn("not yet live", html)
+        # The tenant config endpoint is live now, so the page must point at it
+        # instead of claiming it does not exist.
+        self.assertIn("/api/tenants/{id}/config", html)
+        self.assertNotIn("not yet live", html)
 
     def test_dashboard_uses_real_endpoints_and_honest_states(self):
         html = self._page("dashboard.html")

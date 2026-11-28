@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="en-CA">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ApexVoice business dashboard</title>
+<style>
+:root{--bg:#0b1423;--panel:#162238;--text:#eef4f3;--muted:#a9bcc5;--accent:#75d9c5;--border:#2b3f5c;--focus:#ffd166;--danger:#ffb4a2;--ok:#9de8b6}
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,Arial,sans-serif;background:var(--bg);color:var(--text);line-height:1.5}
+a{color:var(--accent)}:focus-visible{outline:3px solid var(--focus);outline-offset:2px}
+header,main,footer{max-width:1080px;margin:0 auto;padding:16px}header{border-bottom:1px solid var(--border)}
+.card{background:var(--panel);border:1px solid var(--border);border-radius:14px;padding:16px;margin:14px 0}
+.sub{color:var(--muted)}h1,h2{line-height:1.25}
+input{width:100%;padding:11px;border-radius:9px;border:1px solid var(--border);background:#0f1c30;color:var(--text);font:inherit}
+.btn{background:var(--accent);color:#0b1423;border:0;border-radius:10px;padding:11px 16px;font-weight:700;cursor:pointer}
+.btn.secondary{background:transparent;color:var(--text);border:1px solid var(--border)}
+.grid{display:grid;gap:14px}
+@media(min-width:760px){.grid{grid-template-columns:1fr 1fr}}
+nav.top{display:flex;gap:14px;flex-wrap:wrap;align-items:center}
+table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:8px;border-bottom:1px solid var(--border);vertical-align:top}
+pre{white-space:pre-wrap;word-break:break-word}
+.pill{display:inline-block;border:1px solid var(--border);border-radius:999px;padding:3px 9px;font-size:.85rem;color:var(--muted)}
+.err{color:var(--danger)}.ok{color:var(--ok)}
+.meter{height:12px;background:#0f1c30;border-radius:999px;overflow:hidden;border:1px solid var(--border)}
+.meter>span{display:block;height:100%;background:var(--accent);width:0}
+</style></head>
+<body>
+<header>
+<nav class="top" aria-label="Main"><a href="onboarding.html">Onboarding</a><a href="/">Operations</a><span class="pill">Business dashboard</span></nav>
+<h1>ApexVoice business dashboard</h1>
+<p class="sub">Signed-in view of one business. Every figure comes from the live API for the business your session belongs to. If a section has no data it says so; nothing here is simulated.</p>
+</header>
+<main>
+<section class="card" aria-labelledby="loginH">
+<h2 id="loginH">Sign in</h2>
+<p class="sub">Use the owner email and password for this business. The session token is kept in this tab's memory only, never in local storage and never in the address bar.</p>
+<label for="email">Email</label><input id="email" type="email" autocomplete="username" placeholder="owner@example.com">
+<label for="password">Password</label><input id="password" type="password" autocomplete="current-password" placeholder="Password">
+<div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:12px">
+<button type="button" class="btn" id="loginBtn">Sign in</button>
+<button type="button" class="btn secondary" id="logoutBtn">Sign out</button>
+</div>
+<p id="loginStatus" aria-live="polite"></p>
+</section>
+
+<section class="card" aria-labelledby="whoH"><h2 id="whoH">Business</h2><div id="who"><p class="sub">Sign in to load your business.</p></div></section>
+
+<div class="grid">
+<section class="card"><h2>Usage this period</h2><div id="usage"><p class="sub">Sign in to load usage.</p></div></section>
+<section class="card"><h2>Subscription</h2><div id="sub"><p class="sub">Sign in to load your plan.</p></div></section>
+<section class="card"><h2>Recent calls</h2><div id="calls"><p class="sub">Sign in to load calls.</p></div></section>
+<section class="card"><h2>Messages</h2><div id="messages"><p class="sub">Sign in to load messages.</p></div></section>
+<section class="card"><h2>Appointment requests</h2><div id="appointments"><p class="sub">Sign in to load appointment requests.</p></div></section>
+<section class="card"><h2>Configuration</h2><div id="config"><p class="sub">Sign in to load configuration.</p></div></section>
+</div>
+<footer><p class="sub">Appointment requests are requests only. A request is not a booking until the business confirms it.</p></footer>
+</main>
+<script>
+(function(){
+"use strict";
+var sessionToken="";
+var el=function(id){return document.getElementById(id)};
+function esc(v){return String(v==null?"":v).replace(/[&<>"']/g,function(c){return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]})}
+function say(id,text,cls){var n=el(id);n.textContent=text;n.className=cls||""}
+function auth(){return {"Authorization":"Bearer "+sessionToken}}
+function fail(id,error){el(id).innerHTML='<p class="err">'+esc(error&&error.message?error.message:"Request failed")+'</p>'}
+function call(path,options){
+  options=options||{};
+  return fetch(path,{method:options.method||"GET",headers:Object.assign({"Content-Type":"application/json"},auth()),body:options.body,cache:"no-store"})
+    .then(function(r){return r.json().then(function(b){return {ok:r.ok,status:r.status,body:b}})},function(){return {ok:false,status:0,body:{error:{message:"Network error"}}}});
+}
+function empty(node,msg){node.innerHTML='<p class="sub">'+esc(msg)+'</p>'}
+function table(rows,cols){
+  if(!rows.length) return "";
+  var head="<tr>"+cols.map(function(c){return "<th>"+esc(c[1])+"</th>"}).join("")+"</tr>";
+  var body=rows.map(function(r){return "<tr>"+cols.map(function(c){return "<td>"+esc(r[c[0]])+"</td>"}).join("")+"</tr>"}).join("");
+  return '<table>'+head+body+'</table>';
+}
+var tenantId=null;
+
+function loadAll(){
+  if(!tenantId) return;
+  call("/api/tenants/"+tenantId).then(function(r){
+    if(!r.ok){fail("who",r.body.error);return}
+    var t=r.body;
+    el("who").innerHTML='<p><strong>'+esc(t.displayName)+'</strong></p><p class="sub">'+esc(t.legalName)+' &middot; '+esc(t.planId)+' &middot; <span class="ok">'+esc(t.status)+'</span> &middot; '+esc(t.timezone)+'</p>';
+  });
+  call("/api/tenants/"+tenantId+"/usage").then(function(r){
+    if(!r.ok){fail("usage",r.body.error);return}
+    var u=r.body.usedMinutes==null?"0":r.body.usedMinutes, inc=r.body.includedMinutes;
+    var pct=inc?Math.min(100,Math.round(u/inc*100)):0;
+    el("usage").innerHTML='<p>'+esc(u)+' of '+esc(inc==null?"unlimited":inc)+' minutes used this period.</p>'+
+      '<div class="meter" aria-hidden="true"><span style="width:'+pct+'%"></span></div>'+
+      '<p class="sub">Estimated, not a carrier invoice.</p>';
+  });
+  call("/api/tenants/"+tenantId+"/subscription").then(function(r){
+    if(!r.ok){fail("sub",r.body.error);return}
+    var s=r.body;
+    el("sub").innerHTML='<p>Plan: <strong>'+esc(s.planTier)+'</strong> &middot; status: '+esc(s.status)+'</p>'+
+      '<p class="sub">'+esc(s.notice||"")+'</p>';
+  });
+  call("/api/tenants/"+tenantId+"/calls?limit=10").then(function(r){
+    if(!r.ok){fail("calls",r.body.error);return}
+    var items=(r.body.items||[]);
+    el("calls").innerHTML=items.length?table(items,[["startedAt","Started"],["direction","Direction"],["status","Status"],["durationSeconds","Seconds"]]):'<p class="sub">No calls recorded yet.</p>';
+  });
+  call("/api/tenants/"+tenantId+"/messages?limit=10").then(function(r){
+    if(!r.ok){fail("messages",r.body.error);return}
+    var items=(r.body.items||[]);
+    el("messages").innerHTML=items.length?table(items,[["receivedAt","Received"],["callerName","Caller"],["reason","Reason"],["status","Status"]]):'<p class="sub">No messages recorded yet.</p>';
+  });
+  call("/api/tenants/"+tenantId+"/appointments?limit=10").then(function(r){
+    if(!r.ok){fail("appointments",r.body.error);return}
+    var items=(r.body.items||[]);
+    el("appointments").innerHTML=items.length?table(items,[["createdAt","Requested"],["contactName","Name"],["requestedStart","Preferred"],["status","Status"]]):'<p class="sub">No appointment requests yet.</p>';
+  });
+  call("/api/tenants/"+tenantId+"/config").then(function(r){
+    if(!r.ok){fail("config",r.body.error);return}
+    var c=r.body.config||{};
+    el("config").innerHTML='<p>Version <strong>'+esc(r.body.version)+'</strong> &middot; '+esc(c.businessName||"")+'</p>'+
+      '<p class="sub">Receptionist: '+esc(c.receptionistName||"")+' &middot; voice: '+esc((c.voice||{}).voiceId||"")+'</p>'+
+      '<p class="sub">Greeting: '+esc(c.greeting||"")+'</p>';
+  });
+}
+
+el("loginBtn").addEventListener("click",function(){
+  say("loginStatus","Signing in…");
+  fetch("/api/auth/login",{method:"POST",headers:{"Content-Type":"application/json"},cache:"no-store",
+    body:JSON.stringify({email:el("email").value,password:el("password").value})})
+    .then(function(r){return r.json().then(function(b){return {ok:r.ok,status:r.status,body:b}})},function(){return {ok:false,body:{error:{message:"Network error"}}}})
+    .then(function(r){
+      el("password").value="";
+      if(!r.ok){sessionToken="";tenantId=null;say("loginStatus",(r.body.error&&r.body.error.message)||"Sign in failed","err");return}
+      sessionToken=r.body.sessionToken;
+      tenantId=r.body.tenant.id;
+      say("loginStatus","Signed in. Session expires "+r.body.expiresAt,"ok");
+      loadAll();
+    });
+});
+el("logoutBtn").addEventListener("click",function(){
+  if(!sessionToken){say("loginStatus","Not signed in.");return}
+  call("/api/auth/logout",{method:"POST"}).then(function(){
+    sessionToken="";tenantId=null;
+    say("loginStatus","Signed out and session revoked.","ok");
+    ["who","usage","sub","calls","messages","appointments","config"].forEach(function(id){empty(el(id),"Signed out.")});
+  });
+});
+})();
+</script>
+</body>
+</html>

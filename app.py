@@ -1943,6 +1943,31 @@ try:
     def serve_index():
         return read_operations_page()
 
+    # The commercial pages are served same-origin so their fetch() calls reach the
+    # tenant API without CORS, and so a real browser can be pointed at staging.
+    _static_dir = os.path.join(os.path.dirname(__file__), "static")
+    if os.path.isdir(_static_dir):
+        from fastapi.staticfiles import StaticFiles
+        app.mount("/static", StaticFiles(directory=_static_dir), name="static")
+
+        @app.get("/business", response_class=HTMLResponse)
+        def serve_business_dashboard():
+            """Signed-in customer dashboard for one business (tenant sessions)."""
+            path = os.path.join(_static_dir, "commercial", "business-dashboard.html")
+            if not os.path.exists(path):
+                raise HTTPException(status_code=404, detail="Not found")
+            with open(path, "r", encoding="utf-8") as handle:
+                return handle.read()
+
+        @app.get("/platform", response_class=HTMLResponse)
+        def serve_platform_admin():
+            """Operator console for platform administration."""
+            path = os.path.join(_static_dir, "platform-admin.html")
+            if not os.path.exists(path):
+                raise HTTPException(status_code=404, detail="Not found")
+            with open(path, "r", encoding="utf-8") as handle:
+                return handle.read()
+
     @app.get("/operations", response_class=HTMLResponse)
     def serve_operations():
         return read_operations_page()
