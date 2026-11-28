@@ -7,7 +7,7 @@
   "webhook_controls": {
     "status": "blocked",
     "note": "Signature rejection and idempotency are proven offline only; freshness and ingress limits are not enforced on live traffic.",
-    "offlineProgress": "Unsigned, forged and tampered callbacks are rejected before side effects; duplicate CallSid admission is refused; staging rate limits are exercised. Verified against a loopback Redis, not SignalWire."
+    "offlineProgress": "Unsigned, forged and tampered callbacks are rejected before side effects, confirmed on the deployed staging build (unsigned POST returns 403). Duplicate CallSid admission is refused; staging rate limits are exercised. Freshness and live ingress limits are still not enforced on real carrier traffic."
   },
   "model_boundaries": {
     "status": "blocked",
@@ -22,7 +22,7 @@
   "customer_data": {
     "status": "blocked",
     "note": "Retention limits are coded but no live data has been created or deleted, and transcripts are unencrypted in Redis.",
-    "offlineProgress": "Tenant delete purges every apex:t:{tenant}: Redis key before removing records, verified against real Redis with two tenants. Cross-tenant reads and writes are refused. Audio cache and clip TTLs are bounded. Log redaction is unit-tested."
+    "offlineProgress": "Tenant delete purges every apex:t:{tenant}: Redis key before removing records, verified against real Redis with two tenants and against staging (owner login denied after deletion, audit trail retained). Cross-tenant reads and writes are refused over real HTTP on staging (403 forged path, 401 no token). Audio cache and clip TTLs are bounded. Log redaction is unit-tested."
   },
   "provider_readiness": {
     "status": "blocked",
@@ -31,7 +31,7 @@
   },
   "oracle_soak": {
     "status": "blocked",
-    "note": "The Oracle host has not accepted an SSH key, so no soak has been run on it. CI covers the native ARM64 container smoke check only.",
-    "offlineProgress": "qa/benchmark.py measures latency, memory, file descriptors and audio cache on this host and passes its check thresholds; the ARM64 container smoke job passes in CI."
+    "note": "Oracle SSH is restored and the app is deployed, but no sustained soak has been run. A restart drill and resource sampling were done; a long-running load test was not.",
+    "offlineProgress": "Deployed on arm-free-1 (ARM64, 2 vCPU, 768 MB / 0.75 CPU container): 38.65 MiB RSS (5.03% of limit), 0.13% CPU at idle, container health healthy after restart with all tenants retained. ARM64 container smoke job passes in CI and qa/benchmark.py passes its thresholds."
   }
 }
