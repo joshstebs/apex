@@ -45,6 +45,27 @@ Beyond the patch:
   client-supplied `X-Forwarded-For` does not reset either login limit.
 - Python is declared 3.12 everywhere.
 
+## Login throttling (Codex audit, build `6eb2c62`)
+
+Admission and failure recording were separate steps: the limit was checked, the
+password verified, and only then was a failure recorded. Verification is the expensive
+part and ran outside any lock, so concurrent requests all passed the check first.
+
+Measured, 40 simultaneous requests against a limit of 5:
+
+| Design | Password verifications | Refused without hashing |
+| --- | --- | --- |
+| Before | **40** (8x over-admission) | 0 |
+| After | **5** | 35 |
+| Live, deployed, via the public hostname | **8** | 32 |
+
+Attempts are now reserved atomically before verification; a refused attempt increments
+nothing, and a successful sign-in refunds its own attempt. The request body is bounded
+and validated before parsing or hashing (413 oversized, 400 malformed or non-object).
+A throttle-store outage fails closed with 500 rather than an unchecked credential.
+21 regression tests cover both backends, concurrency, lockout expiry, spoofed proxy
+headers and malformed bodies.
+
 ## Verification performed
 
 Measured in the deployed ARM64 image and against the running staging build.
