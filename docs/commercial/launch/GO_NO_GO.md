@@ -19,18 +19,18 @@ Every criterion below must be met, or explicitly waived by Josh in writing with 
 
 | # | Criterion | Status |
 |---|---|---|
-| B1 | Billing verification pilot run under Josh's written approval, inside the $5 CAD cap, with the reconciliation memo completed | **NO** (designed, not run; needs provider credentials on the host) |
+| B1 | Billing verification pilot run under Josh's written approval, inside the $5 CAD cap, with the reconciliation memo completed | **NO** (designed, not run; executable runbook now prepared in `08-pilot-runbook.md` with pre-call checklist, duration safeguards, tally sheet, hard stop rules, abort procedure and reconciliation steps; still needs provider credentials on the host and the prerequisite checklist closed by Command Code, OracleStebs and Josh) |
 | B2 | Gather billing model measured (per use, per segment, or mixed) and the margin model re-run on measured figures with every tier at or above the 40% fully loaded floor at 100% utilisation | **NO** (Gather unpublished and unmeasured; worst case breaks all tiers) |
 | B3 | ElevenLabs billing track for this account identified from a real usage record | **NO** |
 | B4 | Stripe test-mode cycle executed against the running application: signed webhook delivered, checkout activates a tenant, failed payment moves to past due, recovery restores active | **NO** (billing disabled in staging; no webhook ever delivered to the app) |
-| B5 | Final price list approved by Josh in writing (including the Business $209 recommendation or an alternative) | **NO** (recommendations only) |
+| B5 | Final price list approved by Josh in writing | **PARTIAL** (updated 2026-11-28: Josh retained $49/$99/$209 CAD standard voice and the premium add-on table in `02-pricing-margin-model.md` as the provisional price list. It stays provisional, conditional on pilot billing evidence; B5 is met only when Josh confirms the final list after the pilot re-runs the margin model on measured figures) |
 | B6 | Canadian tax treatment set up with professional advice (HST in Ontario; Quebec excluded or handled) | **NO** |
 
 ## Legal and privacy
 
 | # | Criterion | Status |
 |---|---|---|
-| L1 | Legal drafts in `docs/legal-drafts/` reviewed by a lawyer: terms, privacy policy, recording and transcription consent, AI disclosure, acceptable use, service limitations | **NO** (all drafts, unreviewed) |
+| L1 | Legal drafts in `docs/legal-drafts/` reviewed by a lawyer: terms, privacy policy, recording and transcription consent, AI disclosure, acceptable use, service limitations | **NO** (all drafts, unreviewed; the customer documents in `05-customer-docs.md` now carry the Canadian pass, PIPEDA and provincial positions, recording consent including a two-party script option, retention schedule and CASL terms, every statement marked as a draft position for this review) |
 | L2 | Service agreement finalized from the draft in this package, with liability and annual-plan terms settled | **NO** |
 | L3 | Recording stays off by default in production configuration, and the greeting's transcription disclosure is the exact wording callers hear | **PARTIAL** (off by default and disclosed in staging config; the end-to-end disclosure on a live call is unproven because no live call has run) |
 | L4 | Carrier forwarding verified for the first customer's carrier, or the customer uses a provided number | **NO** (TELUS landline conditional forwarding specifically unverified) |
@@ -47,5 +47,5 @@ Every criterion below must be met, or explicitly waived by Josh in writing with 
 ## The decision rule
 
 - **Today: NO-GO for paying customers.** Billing criteria B1 to B5 and live-telephony evidence are entirely unmet, and the commercially proven tier is empty.
-- **GO for exactly one thing next:** the approved, capped billing verification pilot on the Harbour & Main tenant, once T1 (or its waiver), S4, and provider credentials are in place. The pilot is how B1 to B3 get answered for about $4 CAD of expected spend.
+- **GO for exactly one thing next:** the approved, capped billing verification pilot on the Harbour & Main tenant, run from the runbook in `08-pilot-runbook.md` once its prerequisite checklist is closed (T1 or its waiver, S4, provider credentials, backend and host readiness). The pilot is how B1 to B3 get answered for about $4 CAD of expected spend. Provisional pricing ($49/$99/$209 and the premium add-on table) is retained and does not change this rule: no customer is quoted until the pilot closes and Josh confirms the final list under B5.
 - A limited free or paid pilot with a friendly local business becomes defensible only after the billing pilot closes B1 to B3, T2 is proven in staging, and L1 legal review is at least commissioned with the disclosure and consent wording approved for use. Anything earlier sells a product whose per-minute cost is genuinely unknown.
