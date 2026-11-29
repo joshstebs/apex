@@ -350,6 +350,8 @@ def reconstruct_public_webhook_url(request_url_str: str, headers: Dict[str, str]
         return urllib.parse.urlunsplit((proto.split(",")[0].strip(), host.split(",")[0].strip(), parsed.path, parsed.query, ""))
     return request_url_str
 
+from trusted_proxy import safe_public_webhook_url
+
 CLOSING_REQUESTS = {"goodbye", "bye", "that's all", "hang up", "thanks goodbye", "thank you goodbye"}
 
 
@@ -2089,7 +2091,7 @@ try:
     async def signalwire_voice_webhook(request: Request):
         raw_body = (await request.body()).decode("utf-8", errors="ignore")
         params = {k: v[0] for k, v in urllib.parse.parse_qs(raw_body).items()}
-        pub_url = reconstruct_public_webhook_url(str(request.url), dict(request.headers))
+        pub_url = safe_public_webhook_url(str(request.url), dict(request.headers), settings.PUBLIC_URL)
         if not telephony.verify_signalwire_webhook(pub_url, params, raw_body, dict(request.headers)):
             raise HTTPException(status_code=403, detail="Invalid SignalWire webhook signature")
 
@@ -2104,7 +2106,7 @@ try:
     async def signalwire_gather_webhook(request: Request):
         raw_body = (await request.body()).decode("utf-8", errors="ignore")
         params = {k: v[0] for k, v in urllib.parse.parse_qs(raw_body).items()}
-        pub_url = reconstruct_public_webhook_url(str(request.url), dict(request.headers))
+        pub_url = safe_public_webhook_url(str(request.url), dict(request.headers), settings.PUBLIC_URL)
         if not telephony.verify_signalwire_webhook(pub_url, params, raw_body, dict(request.headers)):
             raise HTTPException(status_code=403, detail="Invalid SignalWire webhook signature")
 
@@ -2121,7 +2123,7 @@ try:
     async def signalwire_status_webhook(request: Request):
         raw_body = (await request.body()).decode("utf-8", errors="ignore")
         params = {k: v[0] for k, v in urllib.parse.parse_qs(raw_body).items()}
-        pub_url = reconstruct_public_webhook_url(str(request.url), dict(request.headers))
+        pub_url = safe_public_webhook_url(str(request.url), dict(request.headers), settings.PUBLIC_URL)
         if not telephony.verify_signalwire_webhook(pub_url, params, raw_body, dict(request.headers)):
             raise HTTPException(status_code=403, detail="Invalid SignalWire webhook signature")
         if settings.STAGING:
