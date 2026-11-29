@@ -15,3 +15,6 @@ venv/
 
 # Local agent tooling, not part of the application
 .commandcode/
+.vt/
+__pycache__/
+*.pyc
