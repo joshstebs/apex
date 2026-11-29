@@ -16,6 +16,7 @@ belonging to someone else is indistinguishable from one that does not exist.
 """
 
 import json
+import sys
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
@@ -26,6 +27,7 @@ from tenancy.errors import (
     ValidationFailed,
 )
 from tenancy.rbac import PlatformOperator, TenantPrincipal, require
+from tenancy.throttle import ThrottleCapacityError
 
 # Bounds on the authentication request. A sign-in needs an email and a password and
 # nothing else, so anything larger is rejected before it is parsed into memory or
@@ -95,15 +97,33 @@ def build_router(service, get_service, admin_dependency):
     # --- session ---------------------------------------------------------
     @router.post("/api/auth/login")
     async def login(request: Request):
-        # Read the body here rather than letting FastAPI parse it, so an oversized or
-        # malformed payload is refused before it costs anything. Declaring `body: dict`
-        # would hand the whole document to the parser first.
-        raw = await request.body()
-        if len(raw) > LOGIN_MAX_BODY_BYTES:
-            return _error(413, api_models.error_body(
-                "payload_too_large", "sign-in request body is too large"))
+        # Enforce the size limit while streaming, not after buffering. `request.body()`
+        # would read the whole document into memory first, so a large upload would be
+        # held in full before any check could reject it. Collect chunks and stop as soon
+        # as the limit is passed, then discard.
+        raw = bytearray()
+        async for chunk in request.stream():
+            if not chunk:
+                continue
+            if len(raw) + len(chunk) > LOGIN_MAX_BODY_BYTES:
+                # Do not keep accumulating; abandon the read and refuse.
+                raw = bytearray()
+                return _error(413, api_models.error_body(
+                    "payload_too_large", "sign-in request body is too large"))
+            raw.extend(chunk)
+        # A declared Content-Length above the limit is refused before reading anything,
+        # which also covers a client that streams slowly.
+        declared = request.headers.get("content-length")
+        if declared is not None:
+            try:
+                if int(declared) > LOGIN_MAX_BODY_BYTES:
+                    return _error(413, api_models.error_body(
+                        "payload_too_large", "sign-in request body is too large"))
+            except ValueError:
+                return _error(400, api_models.error_body(
+                    "validation_failed", "content-length is not a number"))
         try:
-            body = json.loads(raw.decode("utf-8"))
+            body = json.loads(bytes(raw).decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
             return _error(400, api_models.error_body(
                 "validation_failed", "sign-in request body must be valid JSON"))
@@ -136,7 +156,22 @@ def build_router(service, get_service, admin_dependency):
         # the expensive password verification for every one of them.
         reservation = None
         if throttle is not None:
-            reservation = throttle.reserve(email, client_ip)
+            try:
+                reservation = throttle.reserve(email, client_ip)
+            except ThrottleCapacityError as exc:
+                # The store is full of active protections and will not evict them.
+                # Fail closed: refuse the login rather than run an unprotected check.
+                # Log the type only: a message could carry a key or an address. The ops
+                # error list lives on the application's database, reached through the
+                # app module so this stays a thin adapter.
+                print(f"[Apex] login throttle unavailable: {type(exc).__name__}", file=sys.stderr)
+                try:
+                    import app as _app
+                    _app.db.note_ops_error("login_throttle_capacity")
+                except Exception:
+                    pass
+                return _error(503, api_models.error_body(
+                    "service_unavailable", "sign-in is temporarily unavailable"))
             if not reservation.allowed:
                 # Same body whether or not the email exists, and no password work is done.
                 return JSONResponse(
