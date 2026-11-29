@@ -3,6 +3,7 @@ Configuration for ApexVoice AI (Vercel Serverless + SignalWire + ElevenLabs + Hu
 All secrets are read strictly from environment variables and never exposed via API responses.
 """
 import json
+import math
 import os
 
 def is_serverless_runtime() -> bool:
@@ -126,7 +127,33 @@ class AppSettings:
             grace = 300
         # Wait this long after the hard cap before a missing status callback is settled once.
         self.STALE_SETTLEMENT_GRACE_SECONDS: int = max(60, min(grace, 3600))
-        self.MONTHLY_BUDGET_LIMIT_USD: float = float(os.getenv("MONTHLY_BUDGET_LIMIT_USD", "5.00"))
+        # Spend ceiling, held in CAD because that is what was approved and what
+        # customers are quoted. The admission path debits USD-denominated model
+        # costs, so the CAD figure is converted once here rather than comparing a
+        # USD spend counter against the raw CAD number.
+        #
+        # The live pilot ceiling is $5.00 CAD (docs/LIVE_PILOT_PROPOSAL.md). At the
+        # audited rate (voice/cost_model.json meta.fx_usd_cad = 1.36) that is
+        # 3.6765 USD. The default is sized from a WORST-CASE rate of 1.40, not the
+        # current 1.36, so FX drift plus card/processor fees cannot push real spend
+        # past the approved CAD ceiling. 5.00 / 1.40 = 3.5714, floored to 3.57 USD,
+        # which is 4.86 CAD at today's rate and stays at or under 5.00 CAD to 1.40.
+        _AUDITED_FX_USD_CAD = 1.36
+        _WORST_CASE_FX_USD_CAD = 1.40
+        _PILOT_CEILING_CAD = 5.00
+        _budget_usd_default = math.floor(_PILOT_CEILING_CAD / _WORST_CASE_FX_USD_CAD * 100) / 100
+        self.MONTHLY_BUDGET_LIMIT_CAD: float = float(
+            os.getenv("MONTHLY_BUDGET_LIMIT_CAD", f"{_PILOT_CEILING_CAD:.2f}")
+        )
+        self.BUDGET_FX_USD_CAD: float = float(
+            os.getenv("BUDGET_FX_USD_CAD", f"{_AUDITED_FX_USD_CAD:.4f}")
+        )
+        self.BUDGET_FX_WORST_CASE_USD_CAD: float = float(
+            os.getenv("BUDGET_FX_WORST_CASE_USD_CAD", f"{_WORST_CASE_FX_USD_CAD:.4f}")
+        )
+        self.MONTHLY_BUDGET_LIMIT_USD: float = float(
+            os.getenv("MONTHLY_BUDGET_LIMIT_USD", f"{_budget_usd_default:.2f}")
+        )
         self.TTS_CLIP_TTL_SECONDS: int = int(os.getenv("TTS_CLIP_TTL_SECONDS", "120"))  # Short-lived 120s TTL
         self.HTTP_UPSTREAM_TIMEOUT_SECONDS: float = float(os.getenv("HTTP_UPSTREAM_TIMEOUT_SECONDS", "5.5"))
 
