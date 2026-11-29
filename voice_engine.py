@@ -247,7 +247,8 @@ class VoiceEngine:
 
     @staticmethod
     def calculate_call_cost_ceiling(duration_seconds: int, provider: str = "signalwire",
-                                   tts_provider: str = "elevenlabs") -> Dict[str, float]:
+                                   tts_provider: str = "elevenlabs",
+                                   fx_buffer: bool = True) -> Dict[str, float]:
         """Upper bound on what a call of this duration can possibly cost.
 
         Unlike calculate_call_cost, this uses the MAXIMUM characters per minute and caps
@@ -257,6 +258,12 @@ class VoiceEngine:
         The two figures are deliberately different. The expected charge drives estimates
         and reporting; the ceiling drives reservation. Using the average for reservation
         is what allowed real spend to run past the approved cap.
+
+        fx_buffer: when True (default) the bound is multiplied by an FX/rounding buffer.
+        The FX rate is an ASSUMPTION, not a guaranteed maximum, so a ceiling that ignored
+        drift would stop being a ceiling the moment the rate moved. The buffer is
+        deliberately small (see FX_BUFFER_FACTOR) because it is applied on top of an
+        already-worst-case character count, not on top of an average.
         """
         from config import settings
         minutes = max(duration_seconds / 60.0, 0.1)
@@ -269,13 +276,45 @@ class VoiceEngine:
         other = (VoiceEngine.RATE_TELEPHONY_SIGNALWIRE_USD
                  if provider == "signalwire" else VoiceEngine.RATE_TELEPHONY_OTHER_USD)
         other += VoiceEngine.RATE_STT_USD + VoiceEngine.RATE_LLM_USD
-        total = round(minutes * other + tts_total, 4)
+        total = minutes * other + tts_total
+        if fx_buffer:
+            total *= VoiceEngine.FX_BUFFER_FACTOR
+        total = round(total, 4)
         return {
             "minutes": round(minutes, 2),
             "chars_bounded": round(chars, 1),
             "cost_tts_max": round(tts_total, 4),
             "cost_total_max": total,
         }
+
+    # Buffers applied when the ceiling must survive assumptions rather than facts.
+    #
+    # FX_BUFFER_FACTOR covers the FX rate being an assumption (1.40 is a projection, not
+    # a guarantee) plus provider billing increments (ElevenLabs bills per 1000 chars in
+    # 1-char granularity; SignalWire bills per minute rounded up). 8% is chosen so the
+    # ceiling still holds if the CAD weakens materially further, without inflating the
+    # reserve enough to make calls unaffordable.
+    FX_BUFFER_FACTOR = 1.08
+
+    @staticmethod
+    def max_duration_that_fits(budget_usd: float, provider: str = "signalwire") -> int:
+        """Largest whole-second duration whose CEILING fits the budget.
+
+        Returns 0 when even one second cannot be reserved, which callers must treat as
+        "refuse admission" rather than "clamp". This is the preferred control: shape the
+        maximum exposure to the budget, instead of pretending a larger exposure fits.
+        """
+        if budget_usd is None or not (budget_usd > 0):
+            return 0
+        lo, hi = 0, 3600
+        # Ceiling is monotonic in duration, so binary search is exact and cheap.
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if VoiceEngine.calculate_call_cost_ceiling(mid, provider=provider)["cost_total_max"] <= budget_usd:
+                lo = mid
+            else:
+                hi = mid - 1
+        return lo
 
     @staticmethod
     def calculate_call_cost(duration_seconds: int, provider: str = "signalwire", tts_provider: str = "elevenlabs") -> Dict[str, float]:

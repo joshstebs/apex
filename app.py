@@ -486,7 +486,16 @@ def apply_call_settlement(call_id: str, duration: int, source: str, carrier_stat
     if source not in ("carrier", "stale_estimate", "manual"):
         raise ValueError("Invalid settlement source")
     ceiling = settings.MAX_CALL_DURATION_SECONDS + settings.STALE_SETTLEMENT_GRACE_SECONDS
-    if duration < 0 or (source != "carrier" and duration > ceiling) or duration > 86400:
+    # A carrier report is authoritative for the DURATION ACHIEVED, not for how long the
+    # call was allowed to run. Previously "carrier" bypassed the cap entirely and only
+    # the 86400 sanity bound applied, so a carrier callback naming a very long call would
+    # be settled at that length and blow past both the reservation and the budget: at
+    # 86400 s the ceiling is 38.20 USD against a 3.57 USD reservation.
+    #
+    # The cap is therefore applied to every source. A carrier figure slightly above the
+    # cap is legitimate (network teardown lag), so the grace window is honoured; beyond
+    # that the figure is not credible for this system and is rejected rather than billed.
+    if duration < 0 or duration > ceiling or duration > 86400:
         raise ValueError("Invalid settlement duration")
     if settings.STAGING and source != "carrier":
         # Live stale sweeps do not run against the zero staging budget.
@@ -802,6 +811,16 @@ def create_voice_clip(spoken_text: str, voice_id: Optional[str]) -> Optional[str
     """
     if settings.use_carrier_speech() or not (voice_engine.elevenlabs_key or "").strip():
         return None
+    # Enforce the character bound BEFORE any provider dispatch. The reservation ceiling
+    # assumes no single synthesis exceeds MAX_TTS_CHARS_PER_CALL; if a long reply were
+    # sent anyway, the provider would bill characters the ceiling never accounted for.
+    # Truncating here (rather than relying on the caller) means every path -- first
+    # attempt, retry inside synthesize_speech_elevenlabs, or concurrent requests -- is
+    # bounded by the same number.
+    limit = settings.MAX_TTS_CHARS_PER_CALL
+    if len(spoken_text) > limit:
+        db.note_ops_error("tts_text_truncated")
+        spoken_text = spoken_text[:limit]
     voice = voice_id or settings.ELEVENLABS_DEFAULT_VOICE_ID
     try:
         clip_id = db.create_tts_clip(spoken_text, voice_id=voice)

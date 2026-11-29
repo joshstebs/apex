@@ -63,7 +63,26 @@ def test_body_limit_stops_reading_mid_stream(monkeypatch):
             raw.extend(piece)
         return refused, stream
 
-    refused, stream = asyncio.run(scenario())
+    # Run the coroutine on its own thread so this test does not depend on whether a loop
+    # is already running in the calling thread. asyncio.run() raises RuntimeError when one
+    # is, which is what made this test fail only in a whole-tree run: another suite leaves
+    # a loop running, and the failure had nothing to do with the body limit.
+    import threading
+    box = {}
+
+    def _runner():
+        try:
+            box["value"] = asyncio.run(scenario())
+        except BaseException as exc:  # surfaced below, on the calling thread
+            box["error"] = exc
+
+    thread = threading.Thread(target=_runner)
+    thread.start()
+    thread.join(timeout=30)
+    assert not thread.is_alive(), "scenario did not finish within 30s"
+    if "error" in box:
+        raise box["error"]
+    refused, stream = box["value"]
     assert refused is True
     # Streaming stopped early: far fewer chunks were pulled than were offered.
     assert stream.pulled < len(stream._chunks), (

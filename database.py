@@ -322,19 +322,25 @@ class Database:
         except Exception:
             default_reserve = None  # fall through to the static default below
         budget = settings.MONTHLY_BUDGET_LIMIT_USD
-        # If the worst-case charge for one full-length call exceeds the entire budget, a
-        # strict ceiling would refuse every call and nothing could ever start. Clamp the
-        # reservation to the budget instead: a single call may then hold the whole cap,
-        # so concurrency collapses to one, which is safe. The residual risk is that such
-        # a call actually reaches worst case and overruns by the difference; that is a
-        # CONFIGURATION mismatch (MAX_CALL_DURATION_SECONDS too high for the cap), so it
-        # is surfaced as an ops error rather than silently ignored.
-        if default_reserve is not None and budget > 0 and default_reserve > budget:
+        # NO CLAMPING. If the full maximum exposure for one call cannot be reserved, the
+        # call is refused. Clamping the reservation to the budget while leaving the
+        # duration unshaped would mean reserving less than the exposure could reach, which
+        # is not a ceiling.
+        #
+        # The exposure is made to fit upstream instead: config._resolve_effective_duration
+        # lowers MAX_CALL_DURATION_SECONDS so that ceiling(max_duration) <= budget. So this
+        # branch is a genuine invariant violation (a config that bypassed that step, or a
+        # rate that changed under it), not the normal path.
+        if default_reserve is not None and budget > 0 and default_reserve > budget + 1e-9:
             try:
-                self.note_ops_error("reserve_exceeds_budget")
+                self.note_ops_error("reserve_exceeds_budget_refused")
             except Exception:
                 pass
-            default_reserve = budget
+            return None, "Maximum call exposure exceeds the budget"
+        if settings.MAX_CALL_DURATION_SECONDS <= 0:
+            # The effective duration collapsed to 0 because even the minimum call cannot
+            # be reserved inside this budget. Refuse rather than run unreserved.
+            return None, "No call length fits the budget"
         try:
             reserve = float(os.getenv("APEX_MAX_CALL_RESERVE_USD",
                                       str(default_reserve if default_reserve else 3.00)))

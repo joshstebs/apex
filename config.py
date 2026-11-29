@@ -120,18 +120,23 @@ class AppSettings:
         self.LOGIN_THROTTLE_WINDOW_SECONDS: int = _bounded_int("LOGIN_THROTTLE_WINDOW_SECONDS", 900, 30, 86400)
         # Name spoken as the owner on the single-business line only. Tenant calls never use it.
         self.RECEPTIONIST_OWNER_NAME: str = os.getenv("RECEPTIONIST_OWNER_NAME", "Josh Stebs")
-        self.MAX_CALL_DURATION_SECONDS: int = int(os.getenv("MAX_CALL_DURATION_SECONDS", "1200"))  # 20 minutes, webhook-level guard only
+        # Requested ceiling on call length. The EFFECTIVE value is derived below: it is
+        # lowered automatically so the worst-case charge for one call always fits inside
+        # the budget. A duration that cannot be reserved must not be allowed to run.
+        self.REQUESTED_MAX_CALL_DURATION_SECONDS: int = int(os.getenv("MAX_CALL_DURATION_SECONDS", "1200"))
         # Hard bound on characters sent to TTS in one call. TTS is billed per character,
         # so without a bound the maximum possible charge for a call is not knowable and no
-        # reservation can be a true ceiling. 30,000 chars is roughly 70 minutes of speech
-        # at a natural 425 chars/min, so it cannot bind on a normal 20-minute call; it
-        # exists to make the worst case finite, not to shape normal usage.
+        # reservation can be a true ceiling.
         self.MAX_TTS_CHARS_PER_CALL: int = max(1000, int(os.getenv("MAX_TTS_CHARS_PER_CALL", "30000")))
         # Upper bound on characters per call-minute used for the reserve CEILING (the
         # average 425 is used for the expected charge). A fast talker or long prompts push
         # past the average; the ceiling must use the high figure or the reservation is an
         # estimate rather than a bound.
         self.MAX_TTS_CHARS_PER_MINUTE: int = max(int(os.getenv("MAX_TTS_CHARS_PER_MINUTE", "900")), 1)
+        # Minimum call length worth admitting at all. Below this the receptionist cannot
+        # complete a greeting and take a message, so refusing is more honest than
+        # admitting a call that cannot function.
+        self.MIN_CALL_DURATION_SECONDS: int = max(int(os.getenv("MIN_CALL_DURATION_SECONDS", "60")), 1)
         try:
             grace = int(os.getenv("STALE_SETTLEMENT_GRACE_SECONDS", "300"))
         except (TypeError, ValueError):
@@ -184,6 +189,7 @@ class AppSettings:
         # A container can run its own watchdog, so the 20-minute cap does not depend
         # on an external scheduler. Serverless has no long-lived process, so it must
         # keep using the external scheduler endpoint.
+        self.MAX_CALL_DURATION_SECONDS: int = self._resolve_effective_duration()
         try:
             interval = int(os.getenv("MAINTENANCE_INTERVAL_SECONDS", "60"))
         except (TypeError, ValueError):
@@ -223,6 +229,41 @@ class AppSettings:
             session_ttl = 43200
         # The contract caps customer sessions at 12 hours.
         self.SESSION_TTL_SECONDS: int = max(300, min(session_ttl, 43200))
+
+    def _resolve_effective_duration(self) -> int:
+        """Largest call length whose worst-case charge fits the budget.
+
+        This is the fix for "clamping is not a ceiling". Rather than reserving a number
+        smaller than the maximum exposure and hoping, the maximum exposure itself is
+        reduced until it genuinely fits. The requested value is an upper bound on what
+        this may return, never a promise that it will be honoured:
+
+          - if the requested duration fits, it is kept unchanged;
+          - if it does not, it is lowered to the largest duration that does, and the
+            reduction is recorded as an ops-visible fact;
+          - if even MIN_CALL_DURATION_SECONDS does not fit, the result is 0, which callers
+            must treat as "admission impossible" rather than "run anyway".
+
+        Staging forces budget 0 and never admits live calls, so the zero case is expected
+        there and is not an error.
+        """
+        requested = max(1, int(getattr(self, "REQUESTED_MAX_CALL_DURATION_SECONDS", 1200)))
+        budget = float(getattr(self, "MONTHLY_BUDGET_LIMIT_USD", 0) or 0)
+        if budget <= 0:
+            # Nothing can be admitted on a zero budget; keep the requested duration so
+            # configuration reporting still shows intent, and let admission refuse.
+            return requested
+        try:
+            from voice_engine import VoiceEngine
+            fits = VoiceEngine.max_duration_that_fits(budget)
+        except Exception:
+            # Fail closed toward a smaller call rather than an unbounded one.
+            return max(1, min(requested, int(self.MIN_CALL_DURATION_SECONDS)))
+        effective = min(requested, fits)
+        if effective < self.MIN_CALL_DURATION_SECONDS:
+            # Cannot admit a usable call inside this budget. 0 means "refuse admission".
+            return 0
+        return effective
 
     def get_webhook_signing_key(self) -> str:
         """Returns the configured SignalWire Signing Key (or API Token fallback)."""
