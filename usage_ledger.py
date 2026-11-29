@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import math
+import threading
 from typing import Any, Dict, Optional
 
 # Billable operation kinds. Kept explicit so an unknown kind is a programming error
@@ -47,6 +48,7 @@ class UsageLedger:
         self._clock = clock
         # In-process fallback for environments without durable storage (tests, local).
         self._local: Dict[str, Dict[str, float]] = {}
+        self._local_lock = threading.Lock()
 
     # -- internals ---------------------------------------------------------
 
@@ -60,6 +62,42 @@ class UsageLedger:
         return record
 
     # -- public API --------------------------------------------------------
+
+    def record_tts_dispatch(self, call_id: str, characters: int) -> bool:
+        """Reserve one billable synthesis within the cumulative call character bound.
+
+        Return False before dispatch when this attempt would exceed the bound. Redis
+        checks and increments in one script so concurrent turns cannot both pass.
+        """
+        from config import settings
+        if not isinstance(characters, int) or characters < 0:
+            raise ValueError("Invalid TTS character count")
+        limit = min(settings.MAX_TTS_CHARS_PER_CALL,
+                    int(settings.MAX_TTS_CHARS_PER_MINUTE *
+                        max(settings.MAX_CALL_DURATION_SECONDS / 60.0, 0.1)))
+        if not self._durable():
+            with self._local_lock:
+                store = self._local.setdefault(call_id, self._empty())
+                if store[KIND_TTS_CHARS] + characters > limit:
+                    return False
+                store[KIND_TTS_CHARS] += characters
+                return True
+        script = """
+local used = tonumber(redis.call('HGET', KEYS[1], 'tts_chars') or '0')
+local amount = tonumber(ARGV[1])
+local limit = tonumber(ARGV[2])
+if not used or not amount or used + amount > limit then return 0 end
+redis.call('HINCRBYFLOAT', KEYS[1], 'tts_chars', amount)
+redis.call('EXPIRE', KEYS[1], ARGV[3])
+return 1
+"""
+        result = self._db._upstash_cmd([
+            "EVAL", script, "1", _usage_key(call_id), str(characters), str(limit),
+            str(self._db.ACCOUNTING_TTL_SECONDS),
+        ])
+        if result not in (0, 1):
+            raise RuntimeError("Usage reservation unavailable")
+        return result == 1
 
     def record(self, call_id: str, kind: str, amount: float, ledger: str = "live") -> Dict[str, float]:
         """Atomically add `amount` of `kind` to this call's cumulative usage.
@@ -89,14 +127,15 @@ class UsageLedger:
         key = _usage_key(call_id, ledger)
         raw = self._db._upstash_cmd(["HGETALL", key])
         record = self._empty()
-        if isinstance(raw, list):
-            for i in range(0, len(raw) - 1, 2):
-                field, value = raw[i], raw[i + 1]
-                if field in record:
-                    try:
-                        record[field] = float(value)
-                    except (TypeError, ValueError):
-                        pass
+        if isinstance(raw, dict):
+            pairs = raw.items()
+        elif isinstance(raw, list):
+            pairs = ((raw[i], raw[i + 1]) for i in range(0, len(raw) - 1, 2))
+        else:
+            raise RuntimeError("Usage ledger response unavailable")
+        for field, value in pairs:
+            if field in record:
+                record[field] = float(value)
         return record
 
     def cost_usd(self, call_id: str, ledger: str = "live") -> float:
@@ -110,7 +149,7 @@ class UsageLedger:
         return round(
             u[KIND_TTS_CHARS] / 1000.0 * settings.ELEVENLABS_USD_PER_1000_CHARS
             + u[KIND_STT_SECONDS] / 60.0 * settings.RATE_STT_USD
-            + u[KIND_LLM_TOKENS] / 1000.0 * (settings.RATE_LLM_USD / 1000.0)
+            + u[KIND_LLM_TOKENS] / 1000.0 * settings.RATE_LLM_USD
             + u[KIND_OPS] * settings.RATE_TELEPHONY_SIGNALWIRE_USD,
             4,
         )

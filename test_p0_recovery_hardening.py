@@ -5,6 +5,7 @@ No production Redis keys, carrier calls, or external providers are used.
 import os, json, urllib.parse
 
 os.environ['VERCEL'] = '1'
+os.environ['APEX_ENVIRONMENT'] = 'local'  # synthetic webhook lifecycle only
 os.environ['APEX_ADMIN_TOKEN'] = 'test-only-secret'
 os.environ['APEX_MAX_CALL_RESERVE_USD'] = '3.00'
 

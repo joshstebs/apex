@@ -78,7 +78,9 @@ def configure(tmp_path):
         "APEX_TTS_PROVIDER": "carrier",
         "RECEPTIONIST_ENABLED": "true",
         "APEX_ADMIN_TOKEN": "routing-admin",
-        "MONTHLY_BUDGET_LIMIT_USD": "5.00",
+        # The fixture admits two sequential calls. The CAD cap is authoritative;
+        # a USD environment override no longer raises the budget.
+        "MONTHLY_BUDGET_LIMIT_CAD": "10.00",
         "APEX_MAX_CALL_RESERVE_USD": "1.00",
         "CRON_SECRET": "routing-scheduler",
         "REQUIRE_MATCHING_INBOUND_NUMBER": "true",

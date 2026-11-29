@@ -65,6 +65,39 @@ def _admit_direct(module, call_id, age=0):
     })
 
 
+def test_concurrent_tts_dispatches_share_one_character_cap(world):
+    """Four racing billable attempts cannot each consume the same remaining cap."""
+    module, tenants, service, client, command = world
+    module.settings.MAX_CALL_DURATION_SECONDS = 120
+    cap = min(module.settings.MAX_TTS_CHARS_PER_CALL,
+              int(module.settings.MAX_TTS_CHARS_PER_MINUTE * 2))
+    attempt = cap // 3
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        accepted = list(pool.map(
+            lambda _: module.usage_ledger.record_tts_dispatch("CA-tts-race", attempt),
+            range(4),
+        ))
+    assert accepted.count(True) == 3
+    assert accepted.count(False) == 1
+    assert module.usage_ledger.get("CA-tts-race")["tts_chars"] == 3 * attempt
+
+
+def test_settlement_keeps_cumulative_provider_usage(world):
+    """Recorded dispatches survive settlement and duplicate callbacks."""
+    module, tenants, service, client, command = world
+    module.settings.MAX_CALL_DURATION_SECONDS = 120
+    command(["SET", module.db.SCHEDULER_KEY, "1", "EX", "300"])
+    assert _admit_direct(module, "CA-usage-settle")[0]
+    assert module.usage_ledger.record_tts_dispatch("CA-usage-settle", 600)
+    assert module.usage_ledger.record_tts_dispatch("CA-usage-settle", 400)
+    # 1,000 characters at $0.18/1,000 exceed the one-second duration estimate.
+    assert module.usage_ledger.cost_usd("CA-usage-settle") == pytest.approx(0.18)
+    assert module.apply_call_settlement("CA-usage-settle", 1, "carrier") == "released"
+    assert _spent(command) == pytest.approx(0.18)
+    assert module.apply_call_settlement("CA-usage-settle", 1, "carrier") == "already_released"
+    assert _spent(command) == pytest.approx(0.18)
+
+
 # ---------------------------------------------------------------------------
 # 1. Reserve exhaustion
 # ---------------------------------------------------------------------------

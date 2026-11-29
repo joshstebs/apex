@@ -13,8 +13,12 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 
 os.environ["VERCEL"] = "1"
+os.environ["APEX_ENVIRONMENT"] = "local"  # synthetic webhook lifecycle only
 os.environ["CRON_SECRET"] = "test-only-scheduler-secret"
 os.environ["APEX_MAX_CALL_RESERVE_USD"] = "3.00"
+# Two sequential calls must fit after the first settles; the production $5 CAD
+# pilot cap intentionally admits only one full reserve at a time.
+os.environ["MONTHLY_BUDGET_LIMIT_CAD"] = "10.00"
 from app import app, db, settings, telephony
 
 # This module drives the shared-state path, so it points the client at a mock and
@@ -63,7 +67,9 @@ def check_lifecycle(command):
         assert admit(first) == (True, None, "created")
         assert command(["TTL", db.ACTIVE_CALL_KEY]) == -1
         assert admit(first) == (True, None, "replay")
-        assert float(command(["GET", monthly_key])) == 3
+        reserve = float(command(["GET", monthly_key]))
+        assert reserve >= settings.ceiling_cost_usd(settings.MAX_CALL_DURATION_SECONDS)
+        assert reserve <= settings.MONTHLY_BUDGET_LIMIT_USD
 
         ending = signed_post("gather", CallSid=first)
         assert ending.status_code == 200 and "<Hangup" in ending.text
@@ -71,7 +77,7 @@ def check_lifecycle(command):
         assert admit(first)[2] == "duplicate"
         assert not admit(second)[0]
         assert command(["GET", db.ACTIVE_CALL_KEY]) == first
-        assert float(command(["GET", monthly_key])) == 3
+        assert float(command(["GET", monthly_key])) == reserve
         assert signed_post("status", CallSid=first).status_code == 200
         assert signed_post("status", CallSid=first, CallStatus="completed").status_code == 400
         assert signed_post("status", CallSid=first, CallStatus="completed", CallDuration="60").json()["budget_reconciled"]
@@ -79,7 +85,10 @@ def check_lifecycle(command):
         db.mark_call_ending(first)
         assert db.get_call(first)["status"] == "completed"
         spend = float(command(["GET", monthly_key]))
-        assert abs(spend - 0.0268) < 1e-8
+        # One minute at the stated USD rates: carrier + STT + LLM + 425 TTS
+        # characters at $0.18 per thousand. This checks the refund independently.
+        expected = round(0.0066 + 0.01118 + 0.005 + 425 * 0.18 / 1000, 4)
+        assert abs(spend - expected) < 1e-8, spend
         assert signed_post("status", CallSid=first, CallStatus="completed", CallDuration="60").status_code == 200
         assert float(command(["GET", monthly_key])) == spend
         assert signed_post("status", CallSid="declined-call", CallStatus="busy").json()["tracked"] is False

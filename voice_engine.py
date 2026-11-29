@@ -167,10 +167,13 @@ class VoiceEngine:
 
         if usage is not None and call_id:
             try:
-                usage.record(call_id, "tts_chars", float(len(text)))
+                if not usage.record_tts_dispatch(call_id, len(text)):
+                    return None
             except Exception:
-                # Never let accounting break the call, but never proceed silently either.
-                print("[Apex] TTS usage accounting failed before dispatch")
+                # A billable request without an accounting record defeats the reserve.
+                # The caller falls back to carrier speech when synthesis returns None.
+                print("[Apex] TTS usage accounting unavailable; refusing dispatch")
+                return None
 
         voice = voice_id or settings.ELEVENLABS_DEFAULT_VOICE_ID
         url = f"https://api.elevenlabs.io/v1/text-to-speech/{voice}"

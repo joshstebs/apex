@@ -346,7 +346,9 @@ class Database:
         try:
             requested = float(os.getenv("APEX_MAX_CALL_RESERVE_USD", "0") or 0)
         except (TypeError, ValueError):
-            requested = 0
+            return None, "Invalid call budget reservation"
+        if not math.isfinite(requested) or requested < 0:
+            return None, "Invalid call budget reservation"
         if requested > reserve:
             reserve = requested
         if not math.isfinite(reserve) or not math.isfinite(budget) or not 0 < reserve <= budget:

@@ -513,13 +513,15 @@ def apply_call_settlement(call_id: str, duration: int, source: str, carrier_stat
     cost = VoiceEngine.calculate_call_cost(int(duration), provider="signalwire")
     try:
         recorded = usage_ledger.cost_usd(call_id)
-    except Exception:
-        recorded = 0.0
+    except Exception as exc:
+        db.note_ops_error("usage_accounting_unavailable")
+        raise RuntimeError("Usage accounting unavailable") from exc
     if recorded > 0:
         # Take the larger of measured and recorded: a call cannot have cost less than the
         # provider operations that were actually dispatched.
         cost = dict(cost)
         cost["cost_total"] = round(max(cost["cost_total"], recorded), 4)
+    accounting = db.get_reservation(call_id)
     ok, err, outcome = db.release_call_slot(call_id, cost["cost_total"], source=source)
     if not ok or not outcome:
         raise RuntimeError(err or "Call settlement unavailable")
@@ -527,16 +529,12 @@ def apply_call_settlement(call_id: str, duration: int, source: str, carrier_stat
     # is never absorbed silently: the ledger keeps the real figure and operations are
     # told, because spend that disappears from the ledger is how a ceiling stops meaning
     # anything.
-    try:
-        reserved = 0.0
-        acct = db.get_reservation(call_id) or {}
-        if acct.get("reserve") is not None:
-            reserved = float(acct["reserve"])
-        overage = float(cost["cost_total"]) - reserved
-        if overage > 0:
-            usage_ledger.record_overage(call_id, overage)
-    except Exception:
-        pass
+    if outcome in ("released", "adjusted") and accounting:
+        reserved = float(accounting["reserve"])
+        previous = float(accounting.get("settled_cost") or reserved)
+        newly_uncovered = max(0.0, float(cost["cost_total"]) - max(reserved, previous))
+        if newly_uncovered > 0:
+            usage_ledger.record_overage(call_id, newly_uncovered)
     call = db.get_call(call_id)
     if call:
         # Usage is metered on first settlement, corrected when a carrier figure replaces an
@@ -890,6 +888,11 @@ def handle_signalwire_inbound_or_connect(
     blocked = staging_cxml_block()
     if blocked:
         return blocked
+    if settings.APEX_ENVIRONMENT == "production" and not settings.carrier_enforces_duration():
+        db.note_ops_error("carrier_duration_unbounded")
+        return telephony.build_signalwire_cxml_hangup(
+            "The automated receptionist is temporarily unavailable. Goodbye."
+        )
     call_id = (params.get("CallSid") or "").strip()
     if not call_id:
         if is_serverless_runtime():
@@ -1041,6 +1044,11 @@ def handle_signalwire_gather_turn(
     blocked = staging_cxml_block()
     if blocked:
         return blocked
+    if settings.APEX_ENVIRONMENT == "production" and not settings.carrier_enforces_duration():
+        db.note_ops_error("carrier_duration_unbounded")
+        return telephony.build_signalwire_cxml_hangup(
+            "The automated receptionist is temporarily unavailable. Goodbye."
+        )
     call_id = params.get("CallSid", "")
     if not call_id or (query_params.get("call_id") and query_params["call_id"] != call_id):
         return telephony.build_signalwire_cxml_hangup("Invalid call session. Goodbye.")

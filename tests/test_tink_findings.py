@@ -350,6 +350,21 @@ def test_usd_budget_cannot_be_set_independently():
     assert float(out.stdout.strip()) < 10, "USD cap was read from the environment"
 
 
+def test_cad_cap_uses_floor_and_never_accepts_a_weaker_fx_rate():
+    out = _run("import config;s=config.settings;"
+               "print(s.MONTHLY_BUDGET_LIMIT_USD,s.BUDGET_FX_WORST_CASE_USD_CAD)",
+               {"MONTHLY_BUDGET_LIMIT_CAD": "1.00",
+                "BUDGET_FX_WORST_CASE_USD_CAD": "1.44"})
+    usd, fx = (float(value) for value in out.stdout.split())
+    assert usd == 0.69  # 1 / 1.44 = 0.6944; round() would overstate.
+    assert usd * fx <= 1.00
+    weak = _run("import config;s=config.settings;"
+                "print(s.MONTHLY_BUDGET_LIMIT_USD,s.BUDGET_FX_WORST_CASE_USD_CAD)",
+                {"BUDGET_FX_WORST_CASE_USD_CAD": "0.01"})
+    weak_usd, weak_fx = (float(value) for value in weak.stdout.split())
+    assert weak_fx >= 1.40 and weak_usd <= 3.57
+
+
 # ---------------------------------------------------------------------------
 # 10. No carrier-native bound => live admission disabled
 # ---------------------------------------------------------------------------
@@ -373,3 +388,60 @@ print("blocked")
 """
     out = _run(code)
     assert "blocked" in out.stdout
+
+
+def test_dial_leg_setting_cannot_unlock_gather_calls():
+    """A Dial timeLimit does not bound a Gather based whole call."""
+    out = _run("import config;s=config.AppSettings();"
+               "s.CARRIER_DURATION_ENFORCEMENT='dial-timelimit';"
+               "print(s.carrier_enforces_duration())")
+    assert out.returncode == 0, out.stderr[-300:]
+    assert out.stdout.strip() == "False"
+
+
+def test_production_webhook_refuses_without_carrier_bound():
+    """The admission route itself must refuse before making a reservation."""
+    from app import handle_signalwire_inbound_or_connect, db, settings
+    from unittest.mock import patch
+    with patch.object(settings, "APEX_ENVIRONMENT", "production"), patch.object(
+        settings, "STAGING", False
+    ), patch.object(settings, "CARRIER_DURATION_ENFORCEMENT", "dial-timelimit"), patch.object(
+        db, "try_acquire_call_slot", side_effect=AssertionError("admission reached")
+    ):
+        cxml = handle_signalwire_inbound_or_connect({"CallSid": "CA-offline"}, {})
+    assert "<Hangup" in cxml
+
+
+def test_tts_dispatch_budget_is_cumulative():
+    from usage_ledger import KIND_TTS_CHARS
+    from config import settings
+    ledger = _local_ledger()
+    cap = min(settings.MAX_TTS_CHARS_PER_CALL,
+              int(settings.MAX_TTS_CHARS_PER_MINUTE *
+                  max(settings.MAX_CALL_DURATION_SECONDS / 60.0, 0.1)))
+    assert ledger.record_tts_dispatch("call-bounded", cap - 1)
+    assert not ledger.record_tts_dispatch("call-bounded", 2)
+    assert ledger.record_tts_dispatch("call-bounded", 1)
+    assert ledger.get("call-bounded")[KIND_TTS_CHARS] == cap
+
+
+def test_usage_cost_prices_llm_tokens_once():
+    from config import settings
+    from usage_ledger import KIND_LLM_TOKENS
+    ledger = _local_ledger()
+    ledger.record("call-llm", KIND_LLM_TOKENS, 1000)
+    assert ledger.cost_usd("call-llm") == pytest.approx(settings.RATE_LLM_USD)
+
+
+def test_tts_accounting_failure_prevents_provider_dispatch():
+    from voice_engine import VoiceEngine
+    from unittest.mock import patch
+    engine = VoiceEngine()
+    engine.elevenlabs_key = "offline-test-key"
+    class BrokenLedger:
+        def record_tts_dispatch(self, call_id, characters):
+            raise RuntimeError("ledger unavailable")
+    with patch("urllib.request.urlopen", side_effect=AssertionError("provider contacted")):
+        assert engine.synthesize_speech_elevenlabs(
+            "hello", usage=BrokenLedger(), call_id="CA-no-accounting"
+        ) is None

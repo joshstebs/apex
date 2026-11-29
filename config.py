@@ -199,14 +199,24 @@ class AppSettings:
         self.BUDGET_FX_USD_CAD: float = float(
             os.getenv("BUDGET_FX_USD_CAD", f"{_AUDITED_FX_USD_CAD:.4f}")
         )
-        self.BUDGET_FX_WORST_CASE_USD_CAD: float = float(
-            os.getenv("BUDGET_FX_WORST_CASE_USD_CAD", f"{_WORST_CASE_FX_USD_CAD:.4f}")
+        try:
+            configured_fx = float(os.getenv(
+                "BUDGET_FX_WORST_CASE_USD_CAD", f"{_WORST_CASE_FX_USD_CAD:.4f}"))
+        except ValueError:
+            configured_fx = float("nan")
+        # An operator may increase the conservative rate, never lower it.
+        self.BUDGET_FX_WORST_CASE_USD_CAD: float = (
+            max(configured_fx, _WORST_CASE_FX_USD_CAD)
+            if math.isfinite(configured_fx) else float("nan")
         )
-        # Derived, floored to the cent so the USD cap can never exceed the CAD ceiling.
-        self.MONTHLY_BUDGET_LIMIT_USD: float = round(
-            _PILOT_CEILING_CAD / max(self.BUDGET_FX_WORST_CASE_USD_CAD, 1e-9), 2
-        ) if not os.getenv("MONTHLY_BUDGET_LIMIT_CAD") else round(
-            self.MONTHLY_BUDGET_LIMIT_CAD / max(self.BUDGET_FX_WORST_CASE_USD_CAD, 1e-9), 2
+        # Floor to cents. round() can round upward and break the CAD inequality.
+        self.MONTHLY_BUDGET_LIMIT_USD: float = (
+            math.floor(self.MONTHLY_BUDGET_LIMIT_CAD /
+                       self.BUDGET_FX_WORST_CASE_USD_CAD * 100) / 100
+            if math.isfinite(self.MONTHLY_BUDGET_LIMIT_CAD)
+            and self.MONTHLY_BUDGET_LIMIT_CAD > 0
+            and math.isfinite(self.BUDGET_FX_WORST_CASE_USD_CAD)
+            else 0.0
         )
         self.TTS_CLIP_TTL_SECONDS: int = int(os.getenv("TTS_CLIP_TTL_SECONDS", "120"))  # Short-lived 120s TTL
         self.HTTP_UPSTREAM_TIMEOUT_SECONDS: float = float(os.getenv("HTTP_UPSTREAM_TIMEOUT_SECONDS", "5.5"))
@@ -367,7 +377,9 @@ class AppSettings:
 
     def carrier_enforces_duration(self) -> bool:
         """True only when the carrier itself bounds call length."""
-        return self.CARRIER_DURATION_ENFORCEMENT in ("dial-timelimit",)
+        # This application uses Gather, not a Dial leg. A configured Dial timeLimit
+        # does not constrain the whole call, so no current setting proves this bound.
+        return False
 
     def durable_storage_backend(self) -> str:
         if self.UPSTASH_REDIS_REST_URL and self.UPSTASH_REDIS_REST_TOKEN:
