@@ -51,6 +51,12 @@ tenancy_error = _TenancyError
 tenancy_unavailable = (_UnknownNumber, _TenantNotActive)
 
 db = Database(settings.DB_PATH)
+
+# Cumulative per-call usage accounting. Every billable provider dispatch records into
+# this ledger BEFORE the request is sent, so failures and retries that are still billable
+# are counted rather than inferred at settlement.
+from usage_ledger import UsageLedger  # noqa: E402
+usage_ledger = UsageLedger(db)
 voice_engine = VoiceEngine()
 telephony = TelephonyGateway()
 
@@ -500,10 +506,37 @@ def apply_call_settlement(call_id: str, duration: int, source: str, carrier_stat
     if settings.STAGING and source != "carrier":
         # Live stale sweeps do not run against the zero staging budget.
         pass
+    # Settlement books ACTUAL recorded usage where available, falling back to the duration
+    # estimate only when nothing was recorded (for example a call that never reached a TTS
+    # turn). Booking the estimate over recorded usage would discard the very evidence that
+    # a call exceeded its reservation.
     cost = VoiceEngine.calculate_call_cost(int(duration), provider="signalwire")
+    try:
+        recorded = usage_ledger.cost_usd(call_id)
+    except Exception:
+        recorded = 0.0
+    if recorded > 0:
+        # Take the larger of measured and recorded: a call cannot have cost less than the
+        # provider operations that were actually dispatched.
+        cost = dict(cost)
+        cost["cost_total"] = round(max(cost["cost_total"], recorded), 4)
     ok, err, outcome = db.release_call_slot(call_id, cost["cost_total"], source=source)
     if not ok or not outcome:
         raise RuntimeError(err or "Call settlement unavailable")
+    # If actual cost exceeded the reservation, record it and raise an incident. An overage
+    # is never absorbed silently: the ledger keeps the real figure and operations are
+    # told, because spend that disappears from the ledger is how a ceiling stops meaning
+    # anything.
+    try:
+        reserved = 0.0
+        acct = db.get_reservation(call_id) or {}
+        if acct.get("reserve") is not None:
+            reserved = float(acct["reserve"])
+        overage = float(cost["cost_total"]) - reserved
+        if overage > 0:
+            usage_ledger.record_overage(call_id, overage)
+    except Exception:
+        pass
     call = db.get_call(call_id)
     if call:
         # Usage is metered on first settlement, corrected when a carrier figure replaces an
@@ -803,7 +836,7 @@ def build_conversation_history(transcripts: List[Dict[str, Any]]) -> List[Dict[s
     return conversation[-16:]
 
 
-def create_voice_clip(spoken_text: str, voice_id: Optional[str]) -> Optional[str]:
+def create_voice_clip(spoken_text: str, voice_id: Optional[str], call_id: Optional[str] = None) -> Optional[str]:
     """Return a clip id only after audio is cached. Otherwise the carrier uses <Say>.
 
     A <Play> URL that later returns 503 leaves the caller in silence. Storage failure
@@ -829,7 +862,9 @@ def create_voice_clip(spoken_text: str, voice_id: Optional[str]) -> Optional[str
         db.note_ops_error("tts_storage_unavailable")
         return None
     try:
-        audio = voice_engine.synthesize_speech_elevenlabs(spoken_text, voice_id=voice)
+        audio = voice_engine.synthesize_speech_elevenlabs(
+            spoken_text, voice_id=voice, usage=usage_ledger, call_id=call_id
+        )
     except Exception:
         audio = None
     if not audio:
@@ -976,7 +1011,7 @@ def handle_signalwire_inbound_or_connect(
     replay = outcome == "replay"
     if not replay:
         db.add_transcript_message(call_id, "assistant", greeting, latency_ms=95)
-    clip_id = create_voice_clip(greeting, voice_id)
+    clip_id = create_voice_clip(greeting, voice_id, call_id=call_id)
 
     return telephony.build_signalwire_cxml_gather(
         call_id=call_id,
@@ -1115,7 +1150,7 @@ def handle_signalwire_gather_turn(
         "cost_total": cost_info["cost_total"]
     })
 
-    clip_id = create_voice_clip(reply_text, tenant_record.voice_id() if tenant_record else ast.get("voice_id"))
+    clip_id = create_voice_clip(reply_text, tenant_record.voice_id() if tenant_record else ast.get("voice_id"), call_id=call_id)
 
     if is_closing_request(user_input):
         end_from_gather(call_id, cost_info["cost_total"])

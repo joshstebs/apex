@@ -77,7 +77,8 @@ def test_reserve_exhaustion_refuses_rather_than_overspending(world):
     command(["SET", module.db.SCHEDULER_KEY, "1", "EX", "300"])
     budget = module.settings.MONTHLY_BUDGET_LIMIT_USD
     reserve = module.db._call_reserve_usd()[0]
-    expected = int(budget // reserve)
+    # Admission is bounded by BOTH the budget and the concurrency ceiling.
+    expected = min(int(budget // reserve), module.settings.MAX_CONCURRENT_CALLS)
 
     admitted = 0
     for i in range(expected + 5):

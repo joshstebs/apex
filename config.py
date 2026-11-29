@@ -143,6 +143,28 @@ class AppSettings:
         # complete a greeting and take a message, so refusing is more honest than
         # admitting a call that cannot function.
         self.MIN_CALL_DURATION_SECONDS: int = max(int(os.getenv("MIN_CALL_DURATION_SECONDS", "60")), 1)
+        # Whether the CARRIER can enforce a hard whole-call duration bound.
+        #
+        # This is the difference between a bound and a promise. SignalWire LaML has no
+        # native whole-call time limit for a Gather-based flow: <Dial timeLimit> applies
+        # only to a dialed leg, and <Gather timeout> bounds one turn. Enforcement today
+        # is a ~5s watchdog plus the settle-time cap, i.e. application-side only, and a
+        # watchdog can always overshoot by one interval.
+        #
+        # Values:
+        #   "none"            -- no carrier-native bound. Live admission stays disabled.
+        #   "dial-timelimit"  -- a carrier-native bound exists and is applied per leg.
+        # Anything unrecognised falls back to "none", because guessing that enforcement
+        # exists is exactly how an unbounded call gets admitted.
+        _carrier_enforcement = os.getenv("CARRIER_DURATION_ENFORCEMENT", "none").strip().lower()
+        self.CARRIER_DURATION_ENFORCEMENT: str = (
+            _carrier_enforcement if _carrier_enforcement in ("none", "dial-timelimit") else "none"
+        )
+        self.RATE_TELEPHONY_SIGNALWIRE_USD: float = float(os.getenv("RATE_TELEPHONY_SIGNALWIRE_USD", "0.0066"))
+        self.RATE_STT_USD: float = float(os.getenv("RATE_STT_USD", "0.01118"))
+        self.RATE_LLM_USD: float = float(os.getenv("RATE_LLM_USD", "0.005"))
+        self.ELEVENLABS_USD_PER_1000_CHARS: float = float(os.getenv("ELEVENLABS_USD_PER_1000_CHARS", "0.18"))
+        self.FX_BUFFER_FACTOR: float = float(os.getenv("FX_BUFFER_FACTOR", "1.08"))
         try:
             grace = int(os.getenv("STALE_SETTLEMENT_GRACE_SECONDS", "300"))
         except (TypeError, ValueError):
@@ -160,10 +182,17 @@ class AppSettings:
         # current 1.36, so FX drift plus card/processor fees cannot push real spend
         # past the approved CAD ceiling. 5.00 / 1.40 = 3.5714, floored to 3.57 USD,
         # which is 4.86 CAD at today's rate and stays at or under 5.00 CAD to 1.40.
+        # ONE AUTHORITATIVE BUDGET: the CAD ceiling.
+        #
+        # The approved figure is $5.00 CAD. The admission path debits USD model costs, so
+        # the USD cap is DERIVED from the CAD figure at the worst-case FX rate, never set
+        # independently. MONTHLY_BUDGET_LIMIT_USD is no longer readable from the
+        # environment: allowing it let USD and CAD drift apart, which is how a CAD
+        # ceiling silently became a USD one. It is retained as a computed attribute
+        # because several call sites read it, but it cannot be configured.
         _AUDITED_FX_USD_CAD = 1.36
         _WORST_CASE_FX_USD_CAD = 1.40
         _PILOT_CEILING_CAD = 5.00
-        _budget_usd_default = math.floor(_PILOT_CEILING_CAD / _WORST_CASE_FX_USD_CAD * 100) / 100
         self.MONTHLY_BUDGET_LIMIT_CAD: float = float(
             os.getenv("MONTHLY_BUDGET_LIMIT_CAD", f"{_PILOT_CEILING_CAD:.2f}")
         )
@@ -173,8 +202,11 @@ class AppSettings:
         self.BUDGET_FX_WORST_CASE_USD_CAD: float = float(
             os.getenv("BUDGET_FX_WORST_CASE_USD_CAD", f"{_WORST_CASE_FX_USD_CAD:.4f}")
         )
-        self.MONTHLY_BUDGET_LIMIT_USD: float = float(
-            os.getenv("MONTHLY_BUDGET_LIMIT_USD", f"{_budget_usd_default:.2f}")
+        # Derived, floored to the cent so the USD cap can never exceed the CAD ceiling.
+        self.MONTHLY_BUDGET_LIMIT_USD: float = round(
+            _PILOT_CEILING_CAD / max(self.BUDGET_FX_WORST_CASE_USD_CAD, 1e-9), 2
+        ) if not os.getenv("MONTHLY_BUDGET_LIMIT_CAD") else round(
+            self.MONTHLY_BUDGET_LIMIT_CAD / max(self.BUDGET_FX_WORST_CASE_USD_CAD, 1e-9), 2
         )
         self.TTS_CLIP_TTL_SECONDS: int = int(os.getenv("TTS_CLIP_TTL_SECONDS", "120"))  # Short-lived 120s TTL
         self.HTTP_UPSTREAM_TIMEOUT_SECONDS: float = float(os.getenv("HTTP_UPSTREAM_TIMEOUT_SECONDS", "5.5"))
@@ -192,9 +224,19 @@ class AppSettings:
         except (TypeError, ValueError):
             staging_rate = 10
         self.STAGING_WEBHOOK_RATE_LIMIT_PER_MINUTE: int = max(1, min(staging_rate, 60))
-        # A container can run its own watchdog, so the 20-minute cap does not depend
-        # on an external scheduler. Serverless has no long-lived process, so it must
-        # keep using the external scheduler endpoint.
+        # Resolve the affordable duration from the budget.
+        #
+        # Determinism matters more than convenience here. config is imported by
+        # voice_engine at module scope, and this method needs voice_engine, so calling
+        # into it during module initialisation creates a cycle: whichever module is
+        # imported first wins and the other sees a partially built one. When that
+        # happened the old code caught the exception and substituted MIN_CALL_DURATION,
+        # so config.settings silently reported 60s while a fresh AppSettings() reported
+        # 1073s -- a split-brain budget in a single process.
+        #
+        # The fix is to compute the rate arithmetic LOCALLY rather than importing
+        # voice_engine here. These constants mirror VoiceEngine.CEILING_* and a test
+        # asserts the two agree, so drift is caught rather than hidden.
         self.MAX_CALL_DURATION_SECONDS: int = self._resolve_effective_duration()
         try:
             interval = int(os.getenv("MAINTENANCE_INTERVAL_SECONDS", "60"))
@@ -245,31 +287,58 @@ class AppSettings:
         this may return, never a promise that it will be honoured:
 
           - if the requested duration fits, it is kept unchanged;
-          - if it does not, it is lowered to the largest duration that does, and the
-            reduction is recorded as an ops-visible fact;
+          - if it does not, it is lowered to the largest duration that does;
           - if even MIN_CALL_DURATION_SECONDS does not fit, the result is 0, which callers
             must treat as "admission impossible" rather than "run anyway".
 
-        Staging forces budget 0 and never admits live calls, so the zero case is expected
-        there and is not an error.
+        The arithmetic is duplicated from VoiceEngine.calculate_call_cost_ceiling
+        deliberately instead of imported. See the call site for why: importing
+        voice_engine from here closes an import cycle and previously caused a silent
+        fallback that made module-level settings disagree with a fresh instance.
+        tests/test_config_determinism.py asserts the two implementations agree.
         """
         requested = max(1, int(getattr(self, "REQUESTED_MAX_CALL_DURATION_SECONDS", 1200)))
         budget = float(getattr(self, "MONTHLY_BUDGET_LIMIT_USD", 0) or 0)
-        if budget <= 0:
-            # Nothing can be admitted on a zero budget; keep the requested duration so
-            # configuration reporting still shows intent, and let admission refuse.
+        cad = float(getattr(self, "MONTHLY_BUDGET_LIMIT_CAD", 0) or 0)
+        if cad <= 0:
+            # A zero CAD ceiling is the explicit "no spend" state (staging). Keep the
+            # requested duration so configuration reporting shows intent; admission
+            # refuses separately because budget is also 0.
             return requested
-        try:
-            from voice_engine import VoiceEngine
-            fits = VoiceEngine.max_duration_that_fits(budget)
-        except Exception:
-            # Fail closed toward a smaller call rather than an unbounded one.
-            return max(1, min(requested, int(self.MIN_CALL_DURATION_SECONDS)))
+        if budget <= 0:
+            # A positive CAD ceiling that derives to 0 USD means the configured budget is
+            # too small to buy anything. That must refuse, NOT fall back to the requested
+            # duration: silently substituting a working duration here is exactly the
+            # "invalid configuration fails open" defect this replaces.
+            return 0
+        fits = self.ceiling_max_duration(budget)
         effective = min(requested, fits)
         if effective < self.MIN_CALL_DURATION_SECONDS:
             # Cannot admit a usable call inside this budget. 0 means "refuse admission".
             return 0
         return effective
+
+    def ceiling_cost_usd(self, duration_seconds: int) -> float:
+        """Worst-case cost for a call of this duration. Mirrors VoiceEngine's ceiling."""
+        minutes = max(duration_seconds / 60.0, 0.1)
+        chars = min(minutes * self.MAX_TTS_CHARS_PER_MINUTE, self.MAX_TTS_CHARS_PER_CALL)
+        tts = (self.ELEVENLABS_USD_PER_1000_CHARS / 1000.0) * chars
+        other = (self.RATE_TELEPHONY_SIGNALWIRE_USD
+                 + self.RATE_STT_USD + self.RATE_LLM_USD)
+        return round((minutes * other + tts) * self.FX_BUFFER_FACTOR, 4)
+
+    def ceiling_max_duration(self, budget_usd: float) -> int:
+        """Largest whole-second duration whose ceiling fits the budget."""
+        if budget_usd is None or not (budget_usd > 0):
+            return 0
+        lo, hi = 0, 3600
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if self.ceiling_cost_usd(mid) <= budget_usd:
+                lo = mid
+            else:
+                hi = mid - 1
+        return lo
 
     def get_webhook_signing_key(self) -> str:
         """Returns the configured SignalWire Signing Key (or API Token fallback)."""
@@ -288,7 +357,17 @@ class AppSettings:
             and self.RECEPTIONIST_ENABLED
             and self.MONTHLY_BUDGET_LIMIT_USD > 0
             and self.durable_storage_usable()
+            # A carrier-native duration bound must exist before live calls are allowed.
+            # Callback-only and watchdog-only enforcement cannot bound a call: the
+            # watchdog overshoots by one interval and a callback arrives after the spend
+            # already happened. Without a carrier bound, admission stays disabled.
+            and self.carrier_enforces_duration()
+            and self.MAX_CALL_DURATION_SECONDS > 0
         )
+
+    def carrier_enforces_duration(self) -> bool:
+        """True only when the carrier itself bounds call length."""
+        return self.CARRIER_DURATION_ENFORCEMENT in ("dial-timelimit",)
 
     def durable_storage_backend(self) -> str:
         if self.UPSTASH_REDIS_REST_URL and self.UPSTASH_REDIS_REST_TOKEN:

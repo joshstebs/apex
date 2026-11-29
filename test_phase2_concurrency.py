@@ -48,26 +48,39 @@ def test_ceiling_is_never_exceeded_under_parallel_admission(world):
     # Every refused call must leave no reservation and no tenant slot behind.
     refused = [r for r in responses if "<Gather" not in r.text]
     assert len(refused) == 5
+    # The reservation is the per-call CEILING, not a fixed 1.00, so the expected spend is
+    # 3 x reserve. Checked against the live reserve rather than a constant that would
+    # silently stop meaning anything when the ceiling model changes.
+    reserve, err = module.db._call_reserve_usd()
+    assert err is None, err
     spend = float(command(["GET", f"apex:spend:{time.strftime('%Y-%m')}"]) or 0)
-    assert abs(spend - 3 * 1.0) < 1e-6, f"reservations should match exactly 3 admissions, got {spend}"
+    assert abs(spend - 3 * reserve) < 1e-6, (
+        f"reservations should be 3 x {reserve} = {3 * reserve}, got {spend}")
 
 
 def test_budget_reservation_cannot_be_oversold_under_contention(world):
     """Concurrent admissions must not each see the same remaining budget."""
     module, tenants, service, client, command = world
-    # $5 budget, $1 reserve: exactly five reservations are possible, whatever the ceiling.
+    # The number that fit is budget // reserve, not a constant: the reserve is now the
+    # per-call ceiling rather than a fixed 1.00, so a hardcoded 5 would pin the old model.
     _limits(platform=50, tenant=50)
+    reserve, err = module.db._call_reserve_usd()
+    assert err is None, err
+    budget = module.settings.MONTHLY_BUDGET_LIMIT_USD
+    expected = max(1, min(12, int(budget // reserve)))
 
     def dial(index):
         return _inbound(client, f"CA-bud-{index:03d}")
 
     with ThreadPoolExecutor(max_workers=10) as pool:
-        responses = list(pool.map(dial, range(12)))
+        responses = list(pool.map(dial, range(expected + 4)))
 
     admitted = sum(1 for r in responses if "<Gather" in r.text)
-    assert admitted == 5, f"budget allowed {admitted} admissions, expected 5"
+    assert admitted == expected, f"budget allowed {admitted} admissions, expected {expected}"
     spend = float(command(["GET", f"apex:spend:{time.strftime('%Y-%m')}"]) or 0)
-    assert abs(spend - 5.0) < 1e-6, spend
+    assert abs(spend - expected * reserve) < 1e-6, (
+        f"spend should be {expected} x {reserve} = {expected * reserve}, got {spend}")
+    assert spend <= budget + 1e-6, "spend exceeded the budget"
 
 
 def test_duplicate_and_late_callbacks_settle_exactly_once(world):

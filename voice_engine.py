@@ -151,10 +151,26 @@ class VoiceEngine:
         text: str,
         voice_id: Optional[str] = None,
         stability: float = 0.5,
-        similarity_boost: float = 0.75
+        similarity_boost: float = 0.75,
+        usage=None,
+        call_id: Optional[str] = None,
     ) -> Optional[bytes]:
+        """Synthesize speech. Returns None on any failure.
+
+        usage/call_id: when provided, the character count is recorded BEFORE the request
+        is sent. A provider can bill a synthesis whose response fails or times out, so
+        recording after a success would undercount exactly the cases that cost money.
+        Every attempt records, so a retry increments again -- a retry is billable too.
+        """
         if not self.elevenlabs_key or not self.elevenlabs_key.strip():
             return None
+
+        if usage is not None and call_id:
+            try:
+                usage.record(call_id, "tts_chars", float(len(text)))
+            except Exception:
+                # Never let accounting break the call, but never proceed silently either.
+                print("[Apex] TTS usage accounting failed before dispatch")
 
         voice = voice_id or settings.ELEVENLABS_DEFAULT_VOICE_ID
         url = f"https://api.elevenlabs.io/v1/text-to-speech/{voice}"

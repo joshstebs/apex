@@ -313,40 +313,42 @@ class Database:
         # NOT from the average per-minute estimate. A margin over an average is not a
         # ceiling: TTS is billed per character, so without a character bound the worst
         # case is unbounded and no reservation could be a true limit.
-        default_reserve = None
+        # NO OVERRIDE PATH. There is deliberately no environment variable that can set
+        # the reservation below the computed ceiling. APEX_MAX_CALL_RESERVE_USD used to
+        # do exactly that: setting it to 0.01 admitted calls while reserving 0.01 against
+        # a 3.57 ceiling, leaving the difference unbacked. An override can only ever make
+        # the reservation LARGER (more conservative), never smaller.
+        budget = settings.MONTHLY_BUDGET_LIMIT_USD
         try:
             from voice_engine import VoiceEngine
             ceiling = VoiceEngine.calculate_call_cost_ceiling(
                 settings.MAX_CALL_DURATION_SECONDS, provider="signalwire")
-            default_reserve = ceiling["cost_total_max"]
-        except Exception:
-            default_reserve = None  # fall through to the static default below
-        budget = settings.MONTHLY_BUDGET_LIMIT_USD
-        # NO CLAMPING. If the full maximum exposure for one call cannot be reserved, the
-        # call is refused. Clamping the reservation to the budget while leaving the
-        # duration unshaped would mean reserving less than the exposure could reach, which
-        # is not a ceiling.
-        #
-        # The exposure is made to fit upstream instead: config._resolve_effective_duration
-        # lowers MAX_CALL_DURATION_SECONDS so that ceiling(max_duration) <= budget. So this
-        # branch is a genuine invariant violation (a config that bypassed that step, or a
-        # rate that changed under it), not the normal path.
-        if default_reserve is not None and budget > 0 and default_reserve > budget + 1e-9:
+            reserve = ceiling["cost_total_max"]
+        except Exception as exc:
+            # Fail closed: an uncomputable ceiling means admission stops, not that it
+            # proceeds with a guessed reservation.
+            try:
+                self.note_ops_error("reserve_ceiling_uncomputable")
+            except Exception:
+                pass
+            return None, f"Reservation ceiling unavailable ({type(exc).__name__})"
+        if settings.MAX_CALL_DURATION_SECONDS <= 0:
+            # The effective duration collapsed to 0 because even the minimum call cannot
+            # be reserved inside this budget. Refuse rather than run unreserved.
+            return None, "No call length fits the budget"
+        if budget > 0 and reserve > budget + 1e-9:
             try:
                 self.note_ops_error("reserve_exceeds_budget_refused")
             except Exception:
                 pass
             return None, "Maximum call exposure exceeds the budget"
-        if settings.MAX_CALL_DURATION_SECONDS <= 0:
-            # The effective duration collapsed to 0 because even the minimum call cannot
-            # be reserved inside this budget. Refuse rather than run unreserved.
-            return None, "No call length fits the budget"
+        # Raising the reservation is allowed; lowering it is not.
         try:
-            reserve = float(os.getenv("APEX_MAX_CALL_RESERVE_USD",
-                                      str(default_reserve if default_reserve else 3.00)))
+            requested = float(os.getenv("APEX_MAX_CALL_RESERVE_USD", "0") or 0)
         except (TypeError, ValueError):
-            return None, "Invalid call budget reservation"
-        # Fail closed if a full-duration call cannot fit the configured budget reserve.
+            requested = 0
+        if requested > reserve:
+            reserve = requested
         if not math.isfinite(reserve) or not math.isfinite(budget) or not 0 < reserve <= budget:
             return None, "Invalid call budget reservation"
         return reserve, None

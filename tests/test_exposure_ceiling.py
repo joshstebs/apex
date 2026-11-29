@@ -67,7 +67,7 @@ def test_requested_duration_is_lowered_when_it_does_not_fit():
     """A request for an unaffordable duration must not be honoured verbatim."""
     V = _ve()
     s = _fresh_settings({"MAX_CALL_DURATION_SECONDS": "3600",
-                         "MONTHLY_BUDGET_LIMIT_USD": "3.57"})
+                         "MONTHLY_BUDGET_LIMIT_CAD": "5.00"})
     assert s.REQUESTED_MAX_CALL_DURATION_SECONDS == 3600
     assert s.MAX_CALL_DURATION_SECONDS < 3600, (
         "a 60-minute request was honoured despite exceeding the budget"
@@ -78,14 +78,14 @@ def test_requested_duration_is_lowered_when_it_does_not_fit():
 
 def test_no_duration_fits_means_zero_so_admission_refuses():
     """When even the minimum call cannot be afforded, the effective duration is 0."""
-    s = _fresh_settings({"MONTHLY_BUDGET_LIMIT_USD": "0.01"})
+    s = _fresh_settings({"MONTHLY_BUDGET_LIMIT_CAD": "0.014"})
     assert s.MAX_CALL_DURATION_SECONDS == 0
 
 
 def test_affordable_request_is_not_shrunk():
     """The fix must not silently shorten calls that already fit."""
     s = _fresh_settings({"MAX_CALL_DURATION_SECONDS": "180",
-                         "MONTHLY_BUDGET_LIMIT_USD": "3.57"})
+                         "MONTHLY_BUDGET_LIMIT_CAD": "5.00"})
     assert s.MAX_CALL_DURATION_SECONDS == 180
 
 
@@ -93,7 +93,7 @@ def test_pilot_durations_are_preserved():
     """The approved pilot lengths must pass through unchanged."""
     for requested in ("180", "300"):
         s = _fresh_settings({"MAX_CALL_DURATION_SECONDS": requested,
-                             "MONTHLY_BUDGET_LIMIT_USD": "3.57"})
+                             "MONTHLY_BUDGET_LIMIT_CAD": "5.00"})
         assert s.MAX_CALL_DURATION_SECONDS == int(requested)
 
 

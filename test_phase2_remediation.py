@@ -85,14 +85,20 @@ def test_multi_slot_calls_can_continue_after_greeting(world):
 def test_budget_reservation_stays_atomic_under_multi_slot(world):
     module, tenants, service, client, command = world
     _set_limits(platform=10, tenant=10)
+    # The reservation is now the CEILING for the configured duration, not a fixed 1.00,
+    # so the number of admissions that fit is budget // reserve rather than a constant.
+    reserve, err = module.db._call_reserve_usd()
+    assert err is None, err
+    budget = module.settings.MONTHLY_BUDGET_LIMIT_USD
+    expected = int(budget // reserve)
     admitted = 0
-    for i in range(7):
+    for i in range(expected + 3):
         sid = f"CA-p2-04{i:02d}"
         if "<Gather" in _inbound(client, sid).text:
             admitted += 1
-    assert admitted == 5
+    assert admitted == expected, f"admitted {admitted}, expected {expected}"
     spent = float(command(["GET", "apex:spend:" + __import__("datetime").datetime.utcnow().strftime("%Y-%m")]))
-    assert abs(spent - 5.0) < 1e-6
+    assert abs(spent - expected * reserve) < 1e-6
 
 
 def test_settlement_frees_only_its_own_multi_slot(world):
