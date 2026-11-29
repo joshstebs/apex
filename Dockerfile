@@ -48,7 +48,17 @@ sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout
 # cloudflared connects through the bridge (172.17.0.1), not container loopback. A
 # default of 127.0.0.1 would distrust every proxied request and collapse all
 # clients onto one address, which makes the per-address login limit useless.
-# Override with APEX_FORWARDED_ALLOW_IPS when the proxy sits elsewhere.
-ENV APEX_FORWARDED_ALLOW_IPS="172.17.0.1"
+# Trusted proxy boundary. This is deployment-specific, so it is configuration with
+# a safe default rather than a constant baked into the image:
+#   - default covers the measured path on arm-free-1 (cloudflared -> Docker bridge
+#     -> container, peer 172.17.0.1)
+#   - loopback is included so a proxy sidecar in the same pod/namespace works
+#   - a compose network, rootless Docker or remote proxy sets APEX_FORWARDED_ALLOW_IPS
+#     to its own peer address; nothing else needs to change
+# Overriding with a wider range (or "*") re-opens header spoofing, so the app-level
+# check in trusted_proxy.py stays in place regardless of this value.
+ENV APEX_FORWARDED_ALLOW_IPS="172.17.0.1,127.0.0.1"
 
-CMD ["sh", "-c", "exec uvicorn app:app --host 0.0.0.0 --port 8000 --proxy-headers --forwarded-allow-ips \"${APEX_FORWARDED_ALLOW_IPS:-172.17.0.1}\""]
+CMD ["sh", "-c", "exec uvicorn app:app --host 0.0.0.0 --port 8000 --proxy-headers --forwarded-allow-ips \"${APEX_FORWARDED_ALLOW_IPS:-172.17.0.1,127.0.0.1}\""]
+
+# ^ single CMD: different proxy layouts override APEX_FORWARDED_ALLOW_IPS only.
