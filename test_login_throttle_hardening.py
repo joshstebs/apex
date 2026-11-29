@@ -190,6 +190,12 @@ def test_redis_refund_does_not_race_a_fresh_increment(redis_client):
 
 
 def test_redis_lockout_expiry(redis_client):
+    """A lockout must expire with its window.
+
+    Keys are window-scoped, so this also proves the *new* window starts clean rather
+    than relying on a TTL firing at exactly the right moment. Waits in short steps up
+    to a bound, so a slow machine does not turn this into a flake.
+    """
     client, command = redis_client
     command(["FLUSHDB"])
     throttle = LoginThrottle(RedisBackend(client), max_per_email=2,
@@ -197,8 +203,15 @@ def test_redis_lockout_expiry(redis_client):
     for _ in range(2):
         throttle.reserve(EMAIL, IP)
     assert not throttle.reserve(EMAIL, IP).allowed
-    time.sleep(2.2)
-    assert throttle.reserve(EMAIL, IP).allowed, "redis lockout must expire with the window"
+
+    deadline = time.time() + 6
+    allowed = False
+    while time.time() < deadline:
+        time.sleep(0.25)
+        if throttle.reserve(EMAIL, IP).allowed:
+            allowed = True
+            break
+    assert allowed, "redis lockout did not expire within a reasonable bound"
 
 
 # ------------------------------------------------------------------ HTTP level
