@@ -218,14 +218,42 @@ class VoiceEngine:
             {"voice_id": "TxGEqnHWrfWFTfGW9XjX", "name": "Josh (Default)", "category": "premade"}
         ]
 
+    # Rates are USD per call-minute, reconciled against voice/cost_model.json and the
+    # providers' actual billing units. The previous values understated every line
+    # (TTS worst, 5.1x) because they were per-minute guesses where the vendor bills
+    # per character. See tests/test_cost_model_reconciliation.py for the derivation.
+    #
+    # The audited all-in figure is 0.135 CAD/min = 0.0993 USD/min at 1.36.
+    # These rates are deliberately the audited figures, not a conservative uplift:
+    # the reservation layer adds its own headroom (see RESERVE_SAFETY_FACTOR).
+    RATE_TELEPHONY_SIGNALWIRE_USD = 0.0066      # $0.0066/min inbound, confirmed list price
+    RATE_TELEPHONY_OTHER_USD = 0.003
+    RATE_STT_USD = 0.01118                      # 0.0152 CAD/min audited allowance / 1.36
+    RATE_LLM_USD = 0.005                        # 0.015 USD per 3-min call / 3
+    # ElevenLabs bills USD per 1000 CHARS, not per minute. 0.18 USD/kchar x 425
+    # chars/min = 0.0765 USD/min, which is 0.104 CAD/min - the audit figure.
+    ELEVENLABS_USD_PER_1000_CHARS = 0.18
+    CHARS_PER_CALL_MINUTE = 425
+    RATE_TTS_FALLBACK_USD = 0.001
+    # Multiplier applied when computing the amount to RESERVE at admission. Settlement
+    # books the measured cost, so a reservation that is too high is refunded, while one
+    # that is too low silently overspends the cap. 1.25 covers provider rounding and
+    # request-to-request variation in character count without double-counting.
+    RESERVE_SAFETY_FACTOR = 1.25
+
     @staticmethod
     def calculate_call_cost(duration_seconds: int, provider: str = "signalwire", tts_provider: str = "elevenlabs") -> Dict[str, float]:
         minutes = max(duration_seconds / 60.0, 0.1)
-        telephony_rate = 0.0055 if provider == "signalwire" else 0.003
-        stt_rate = 0.0043
-        llm_rate = 0.002
-        tts_rate = 0.015 if tts_provider == "elevenlabs" else 0.001
-        
+        telephony_rate = (VoiceEngine.RATE_TELEPHONY_SIGNALWIRE_USD
+                          if provider == "signalwire" else VoiceEngine.RATE_TELEPHONY_OTHER_USD)
+        stt_rate = VoiceEngine.RATE_STT_USD
+        llm_rate = VoiceEngine.RATE_LLM_USD
+        if tts_provider == "elevenlabs":
+            tts_rate = (VoiceEngine.ELEVENLABS_USD_PER_1000_CHARS
+                        / 1000.0 * VoiceEngine.CHARS_PER_CALL_MINUTE)
+        else:
+            tts_rate = VoiceEngine.RATE_TTS_FALLBACK_USD
+
         total_per_min = telephony_rate + stt_rate + llm_rate + tts_rate
         bland_rate_per_min = 0.12
         

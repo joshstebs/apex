@@ -304,8 +304,25 @@ class Database:
     # -------------------------------------------------------------------------
     def _call_reserve_usd(self) -> Tuple[Optional[float], Optional[str]]:
         """Reads the per-call budget reservation; fails closed on bad configuration."""
+        # The reservation is a CEILING, not the expected charge: it is what admission
+        # withholds so concurrent calls cannot jointly overrun the cap. Settlement later
+        # books the measured cost and refunds the difference, so reserving high is safe
+        # while reserving low silently permits overspend.
+        #
+        # Default derives from the reconciled cost model at the maximum call duration,
+        # times a safety factor, rather than a hardcoded number that drifts from reality.
+        default_reserve = None
         try:
-            reserve = float(os.getenv("APEX_MAX_CALL_RESERVE_USD", "3.00"))
+            from voice_engine import VoiceEngine
+            worst = VoiceEngine.calculate_call_cost(
+                settings.MAX_CALL_DURATION_SECONDS, provider="signalwire")
+            default_reserve = round(
+                worst["cost_total"] * VoiceEngine.RESERVE_SAFETY_FACTOR, 2)
+        except Exception:
+            default_reserve = None  # fall through to the static default below
+        try:
+            reserve = float(os.getenv("APEX_MAX_CALL_RESERVE_USD",
+                                      str(default_reserve if default_reserve else 3.00)))
         except (TypeError, ValueError):
             return None, "Invalid call budget reservation"
         # Fail closed if a full-duration call cannot fit the configured budget reserve.
