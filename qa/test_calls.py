@@ -254,7 +254,10 @@ def test_concurrent_calls_failed_hangup_and_late_callback(tmp_path, redis_comman
             month = now.strftime("apex:spend:%Y-%m")
             assert call.end(owner).json()["settlement"] == "adjusted"
             spend = float(redis_command(["GET", month]))
-            assert call.end(owner).json()["settlement"] == "already_released"
+            with ThreadPoolExecutor(max_workers=4) as executor:
+                retries = list(executor.map(call.end, [owner] * 4))
+            assert all(response.status_code == 200 for response in retries)
+            assert {response.json()["settlement"] for response in retries} == {"already_released"}
             assert float(redis_command(["GET", month])) == spend
             assert db.get_call(owner)["duration_seconds"] == 18
             assert call.actions == ["carrier-hangup"]
