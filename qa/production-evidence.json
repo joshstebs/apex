@@ -33,5 +33,20 @@
     "status": "blocked",
     "note": "Oracle SSH is restored and the app is deployed, but no sustained soak has been run. A restart drill and resource sampling were done; a long-running load test was not.",
     "offlineProgress": "Deployed on arm-free-1 (ARM64, 2 vCPU, 768 MB / 0.75 CPU container): 38.65 MiB RSS (5.03% of limit), 0.13% CPU at idle, container health healthy after restart with all tenants retained. ARM64 container smoke job passes in CI and qa/benchmark.py passes its thresholds."
+  },
+  "tenant_isolation": {
+    "status": "blocked"
+  },
+  "billing_safeguards": {
+    "status": "blocked"
+  },
+  "browser_mobile": {
+    "status": "blocked"
+  },
+  "dependency_secret_scans": {
+    "status": "blocked"
+  },
+  "rollback": {
+    "status": "blocked"
   }
 }
