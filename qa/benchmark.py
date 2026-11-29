@@ -55,7 +55,6 @@ def call_turn(harness, index):
 
 
 def run(args):
-    install_egress_guard()
     with tempfile.TemporaryDirectory(prefix="apex-bench-") as temp:
         with simulate(Path(temp), tts=True) as harness:
             harness.provider_delays_ms.update(llm=args.llm_ms, tts=args.tts_ms)
@@ -114,6 +113,7 @@ def main():
     if not (1 <= args.calls <= 500 and 1 <= args.requests <= 5000 and 1 <= args.workers <= 32
             and 0 <= args.llm_ms <= 250 and 0 <= args.tts_ms <= 250):
         parser.error("Use 1–500 calls, 1–5000 health requests, 1–32 workers, and 0–250 ms provider delays")
+    install_egress_guard()
     report = run(args)
     output = json.dumps(report, indent=2)
     print(output)
