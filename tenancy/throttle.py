@@ -87,12 +87,26 @@ class MemoryBackend:
             self._refund_marks.pop(key, None)
 
     def _make_room(self, now, replacing=False):
-        """Keep the store bounded without evicting an active protection."""
+        """Keep the store bounded without evicting an active protection.
+
+        Both maps are bounded. Refund markers are the riskier of the two: a marker is
+        written on every successful login, so without a cap an ordinary busy service
+        would grow them without limit. Markers are only there to make a refund
+        idempotent for the life of its window, so when the marker map is full the
+        oldest-expiring markers are dropped first. Dropping one costs at most a
+        repeated refund being applied twice for that reservation, which can only
+        reduce a counter by one extra — never an active lockout being forgotten.
+        Counters are never dropped while live; that raises instead.
+        """
         if replacing:
             return
-        if len(self._counts) < self._max_entries:
-            return
-        self._prune(now)
+        if len(self._counts) >= self._max_entries or len(self._refund_marks) >= self._max_entries:
+            self._prune(now)
+        if len(self._refund_marks) >= self._max_entries:
+            # Evict the markers closest to expiry; they protect the least remaining time.
+            for key, _expires in sorted(self._refund_marks.items(), key=lambda item: item[1])[
+                    : len(self._refund_marks) - self._max_entries + 1]:
+                del self._refund_marks[key]
         if len(self._counts) >= self._max_entries:
             self.capacity_rejections += 1
             raise ThrottleCapacityError("throttle store is full of active entries")

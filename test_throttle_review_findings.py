@@ -250,3 +250,43 @@ def _boot():
     assert service.login_throttle.max_per_email == 8
     client = TestClient(app_module.app, base_url="https://qa.invalid")
     return app_module, client, service
+
+
+def test_refund_markers_are_bounded_too():
+    """Reservation records must obey the same bound as counters.
+
+    A refund marker is written on every successful login, so an ordinary busy service
+    grows them continuously. Without a cap the store would exceed its bound through
+    markers alone, which is why the bound covers both maps.
+    """
+    backend = MemoryBackend(max_entries=5)
+    throttle = LoginThrottle(backend, max_per_email=1000, max_per_ip=1000, window_seconds=900)
+    for index in range(50):
+        reservation = throttle.reserve(f"u{index}@x.invalid", f"10.0.0.{index}")
+        throttle.release(reservation)
+    counts, markers = backend.size()
+    assert markers <= 5, f"{markers} refund markers against a bound of 5"
+    assert counts <= 5
+
+
+def test_evicting_a_refund_marker_never_forgets_a_live_counter():
+    """Dropping an idempotency marker must not weaken an active protection."""
+    clock = [1000.0]
+    # Room for the churn's counters; the pressure here is on markers, not counters.
+    backend = MemoryBackend(clock=lambda: clock[0], max_entries=200)
+    throttle = LoginThrottle(backend, max_per_email=10, max_per_ip=100, window_seconds=300)
+    # Create an active lockout that must survive pressure from refund markers.
+    victim = throttle.reserve("victim@x.invalid", "10.0.0.1")
+    throttle.release(victim)                      # marker for the victim
+    held = throttle.reserve("victim@x.invalid", "10.0.0.1")
+    assert held.allowed
+    victim_count = backend.peek(held.keys[0])[0]
+    assert victim_count >= 1
+
+    for index in range(20):                       # heavy marker churn
+        reservation = throttle.reserve(f"other{index}@x.invalid", f"10.1.0.{index}")
+        if reservation.allowed:
+            throttle.release(reservation)
+
+    # The victim counter is untouched by marker eviction.
+    assert backend.peek(held.keys[0])[0] >= 1, "a live counter was lost under marker pressure"

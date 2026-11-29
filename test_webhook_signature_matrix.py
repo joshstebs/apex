@@ -75,12 +75,20 @@ def _boot():
     config_module.settings.DB_PATH = os.environ["DB_PATH"]
     config_module.settings.TENANCY_DB_PATH = os.environ["TENANCY_DB_PATH"]
 
+    # Rebind every module that caches a settings object. A sibling module (or the
+    # no-key control below) can leave a stale reference behind, and then this
+    # fixture would silently run without its synthetic key.
     import tenancy_bridge
     tenancy_bridge.settings = config_module.settings
+    import telephony as telephony_module
+    telephony_module.settings = config_module.settings
+    assert telephony_module.settings.get_webhook_signing_key() == SIGNING_KEY, \
+        "the matrix requires its synthetic signing key to be in force"
 
     for name in ("app", "tenant_api", "trusted_proxy"):
         sys.modules.pop(name, None)
     import app as app_module
+    app_module.telephony.settings = config_module.settings
     from database import Database
     app_module.db = Database(os.environ["DB_PATH"])
     return app_module
@@ -282,3 +290,13 @@ def test_without_a_signing_key_everything_is_refused():
         "X-SignalWire-Signature": signature,
     })
     assert response.status_code == 403, "no key must fail closed even for a valid signature"
+
+    # Restore the matrix's key so a later module in the same process is unaffected.
+    os.environ["SIGNALWIRE_SIGNING_KEY"] = SIGNING_KEY
+    os.environ["SIGNALWIRE_API_TOKEN"] = "synthetic"
+    config_module = __import__("config")
+    importlib.reload(config_module)
+    import telephony as telephony_module
+    telephony_module.settings = config_module.settings
+    import tenancy_bridge
+    tenancy_bridge.settings = config_module.settings
