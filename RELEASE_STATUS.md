@@ -20,13 +20,53 @@
 - Customer API: session auth, RBAC on every handler, tenant/config/usage/subscription/calls/messages/appointments, export, and platform create/suspend/reactivate/delete/audit. Tenant scope always comes from the session; a foreign object id is indistinguishable from a missing one.
 - The previously skipped cross-tenant contract suite now runs: 12/12 pass against the live API in CI.
 
+## Phase 2 remediation
+
+Tink's consolidated Phase 2 patch is applied on PR #22 and deployed as build `767376a`.
+Reconciling my manual reconstruction against the original found three lost hunks (the
+dashboard live-call read, the pause endpoint's multi-slot loop, and `count_active_calls`),
+all recovered; a source-and-symbol test now pins every patch behaviour so a silent
+transcription loss fails rather than passing review.
+
+Beyond the patch:
+- Operator spending caps are a persisted tenant record consulted at admission; they
+  survive restart, cannot be raised by the tenant, are purged with the tenant, and fail
+  closed when unreadable.
+- Plan and cap ceilings are checked **before** a slot is taken. They were only checked on
+  a failed acquisition, so an over-cap call was admitted whenever the tenant was idle.
+- Plan minutes are reserved for calls already in flight, so concurrent calls cannot
+  jointly overspend the allowance.
+- A usage-ordering bug was found and fixed: a retried queue entry could overwrite a
+  **newer** carrier figure. Writes now carry a timestamp and the queue write is atomic.
+- The SQLite update path uses a shared column allowlist; it previously interpolated dict
+  keys into SQL with none (an injected column expression was accepted before the fix).
+- The voicemail fallback writes a tenant message row instead of only flagging the call.
+- The proxy peer is the Docker bridge gateway, verified through the public hostname: a
+  client-supplied `X-Forwarded-For` does not reset either login limit.
+- Python is declared 3.12 everywhere.
+
 ## Verification performed
 
-- **44/44 standalone scripts**, many against a real loopback `redis-server`.
-- **44 call/runner pytest tests** and **12 tenant contract tests**, plus the 5 tenancy/billing package suites.
-- Chromium commercial suite, ARM64 container smoke and security scans pass in GitHub CI on every PR.
-- `compileall` clean; benchmark gate passes.
-- 7 Playwright checks were previously green via CI only; Playwright cannot run on this Android host.
+Measured in the deployed ARM64 image and against the running staging build.
+
+| Suite | Result |
+| --- | --- |
+| Standalone scripts (`qa.run_legacy`) | **55/55** |
+| Phase 2 remediation, settlement, spending caps | **34/34** |
+| Patch reconciliation (source and symbol level) | **21/21** |
+| Multi-slot concurrency, reservations, races | **7/7** |
+| Upstash REST contract (local server) | **2/2** |
+| Tenant backfill, two businesses, rollback | **8/8** |
+| Tenancy flag scope and leak tests | **6/6** |
+| Dashboard auth, logout, stale session, errors | **10/10** |
+| QA call and runner | **44/44** |
+| Tenant contract (integrated fixture) | **12/12** |
+| Package suites | **298/298** |
+| Sustained simulated calls | 120 calls x 2 turns, **no slot or usage leaked** |
+| Chromium against staging | **19/19** |
+
+Playwright cannot run on this Android host, so browser checks run on the Oracle host and
+in CI. `compileall` clean; benchmark gate passes.
 
 ## Deployed build (verified this pass)
 
@@ -63,6 +103,13 @@ unsigned webhook **403**; tenant API **401** without a session; forged bearer **
 Known test defect, not a merge blocker: `test_tenancy_flag.py` fails with
 `sqlite3.OperationalError` under a combined pytest run because `config.DB_PATH` is
 read at import time. CI runs that file in its own process, so CI is green.
+
+## Controlled live pilot
+
+`docs/LIVE_PILOT_PROPOSAL.md` is prepared and **not activated**: 10 inbound calls,
+180 s each, $5.00 CAD ceiling, Harbour & Main only, with three independent emergency
+stops. It requires seven provider credentials that do not exist here, plus Josh's
+explicit approval. It is the only path to closing Gates 3 and 4.
 
 ## Still blocking production
 

@@ -7,7 +7,7 @@
   "webhook_controls": {
     "status": "blocked",
     "note": "Signature rejection and idempotency are proven offline only; freshness and ingress limits are not enforced on live traffic.",
-    "offlineProgress": "Unsigned, forged and tampered callbacks are rejected before side effects, confirmed on the deployed staging build (unsigned POST returns 403). Duplicate CallSid admission is refused; staging rate limits are exercised. Freshness and live ingress limits are still not enforced on real carrier traffic."
+    "offlineProgress": "Unsigned, forged and tampered callbacks are rejected before side effects, confirmed on the deployed build (unsigned POST 403). Duplicate CallSid admission is refused and a replayed settlement does not double-bill. Proxy peer is now the Docker bridge gateway, verified through the public hostname: 8 failed logins on one email returns 429, the per-address limit engages at 30 cumulative, and a client-supplied X-Forwarded-For does not reset either (40/40 spoofed attempts answered 429). Freshness and live ingress limits are still not enforced on real carrier traffic."
   },
   "model_boundaries": {
     "status": "blocked",
@@ -22,16 +22,16 @@
   "customer_data": {
     "status": "blocked",
     "note": "Retention limits are coded but no live data has been created or deleted, and transcripts are unencrypted in Redis.",
-    "offlineProgress": "Tenant delete purges every apex:t:{tenant}: Redis key before removing records, verified against real Redis with two tenants and against staging (owner login denied after deletion, audit trail retained). Cross-tenant reads and writes are refused over real HTTP on staging (403 forged path, 401 no token). Audio cache and clip TTLs are bounded. Log redaction is unit-tested."
+    "offlineProgress": "Tenant delete purges every apex:t:{tenant}: Redis key before removing records, verified against real Redis and staging (owner login denied after deletion, audit retained). Cross-tenant reads and writes refused over real HTTP (403 forged path, 401 no token). Backfill verified with two businesses holding separate greetings, configs, messages, usage and logins, plus rollback on an isolated copy. Usage ordering fixed so a retried queue entry cannot overwrite a newer carrier figure. Log redaction unit-tested."
   },
   "provider_readiness": {
     "status": "blocked",
     "note": "No live SignalWire, ElevenLabs or Hugging Face request has been made, and no carrier-native cutoff exists.",
-    "offlineProgress": "Duration enforcement is a watchdog polling about every 5 seconds near the deadline, bounding overshoot to roughly one active interval. SignalWire Dial timeLimit applies only to a dialed leg, which this app does not use, so an exact cutoff is not available and is not claimed. No billing alerts exist."
+    "offlineProgress": "Duration enforcement is a watchdog polling about every 5 seconds near the deadline, bounding overshoot to roughly one active interval. SignalWire Dial timeLimit applies only to a dialed leg, which this app does not use, so an exact cutoff is not available and is not claimed. Upstash REST contract verified locally against a server implementing Upstash's documented request/response shape; Upstash's own command coverage unverified. No live SignalWire, ElevenLabs or Hugging Face request has been made."
   },
   "oracle_soak": {
     "status": "blocked",
     "note": "Oracle SSH is restored and the app is deployed, but no sustained soak has been run. A restart drill and resource sampling were done; a long-running load test was not.",
-    "offlineProgress": "Deployed on arm-free-1 (ARM64, 2 vCPU, 768 MB / 0.75 CPU container): 38.65 MiB RSS (5.03% of limit), 0.13% CPU at idle, container health healthy after restart with all tenants retained. ARM64 container smoke job passes in CI and qa/benchmark.py passes its thresholds."
+    "offlineProgress": "Deployed on arm-free-1 (ARM64, 2 vCPU, 768 MB / 0.75 CPU container). Soak in-process: 120 simulated calls x 2 turns through the real webhook handlers, no slot or usage leaked, duplicate callbacks did not inflate usage. Restart drill kept all tenants. Backup restore verified on disposable copies: both databases pass integrity and row counts match. A long-running load test on the host is still not run."
   }
 }
