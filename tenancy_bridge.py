@@ -20,7 +20,7 @@ import json
 import os
 from datetime import datetime, timezone
 
-from config import settings
+import config as config_module
 from tenancy.throttle import LoginThrottle, MemoryBackend, RedisBackend
 from tenancy import (
     AuthService, PhoneMapping, SQLiteStore, TenantConfig, TenantKeySpace,
@@ -28,6 +28,10 @@ from tenancy import (
     routing as tenancy_routing,
 )
 from tenancy.errors import ValidationFailed
+
+from config import install_live_settings as _install_live_settings
+
+settings = _install_live_settings()
 
 
 class RedisTenantClient:

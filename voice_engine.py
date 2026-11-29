@@ -9,7 +9,9 @@ import time
 import urllib.request
 import urllib.error
 from typing import Dict, Any, List, Optional, Tuple
-from config import settings
+from config import install_live_settings
+
+settings = install_live_settings()
 
 class VoiceEngine:
     def __init__(self, hf_token: str = None, elevenlabs_key: str = None):

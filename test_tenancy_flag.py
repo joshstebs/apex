@@ -31,6 +31,14 @@ def _boot(tenancy_enabled, tenant=False):
     # mapping into the next and silently change what is being tested.
     directory = tempfile.mkdtemp()
     _BOOTS.append(directory)
+    # Clear the durable-store variables other modules mutate at import time
+    # (test_call_lifecycle.py sets UPSTASH_REDIS_REST_URL to a dead mock and VERCEL=1
+    # at module scope). Left in place, this module would build a Redis-backed throttle
+    # pointed at "https://mock.invalid" and fail while trying to reach it, which has
+    # nothing to do with the flag being tested.
+    for stale in ("UPSTASH_REDIS_REST_URL", "UPSTASH_REDIS_REST_TOKEN",
+                  "TURSO_DATABASE_URL", "TURSO_AUTH_TOKEN", "VERCEL", "APEX_HOSTED"):
+        os.environ.pop(stale, None)
     os.environ.update({
         "TENANCY_ENABLED": "true" if tenancy_enabled else "false",
         "TENANCY_DB_PATH": os.path.join(directory, "tenancy.db"),
@@ -46,6 +54,13 @@ def _boot(tenancy_enabled, tenant=False):
     })
     import config as config_module
     importlib.reload(config_module)
+    # A reload rebuilds `config.settings`, but other modules in the same process
+    # assign onto it at import time (fixtures set UPSTASH_REDIS_REST_URL to
+    # "https://qa-redis.invalid" and similar). Clear the attributes that route this
+    # test at a store it does not own, so it exercises a plain local SQLite path.
+    for attr in ("UPSTASH_REDIS_REST_URL", "UPSTASH_REDIS_REST_TOKEN",
+                 "TURSO_DATABASE_URL", "TURSO_AUTH_TOKEN"):
+        setattr(config_module.settings, attr, "")
     import tenancy_bridge
     tenancy_bridge.reset_service(None)
     import app as app_module

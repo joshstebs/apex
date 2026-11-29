@@ -261,3 +261,30 @@ class AppSettings:
         return "local_sqlite"
 
 settings = AppSettings()
+
+
+class LiveSettings:
+    """Proxy that always reads the current `config.settings`.
+
+    Consumer modules that write `from config import settings` capture whichever
+    object existed at first import. Anything that reloads `config` (tests flipping
+    TENANCY_ENABLED or pointing DB_PATH at a temp directory) replaces that object,
+    so the captured copies go stale and silently keep using old paths and flags.
+
+    Rebinding a module's `settings` to this proxy makes every attribute read resolve
+    against the live instance, so a reload is honoured without editing each
+    consumer's call sites. Assigning a concrete object back onto a module defeats it,
+    which is why the test fixtures rebind through `install_live_settings` instead.
+    """
+
+    def __getattr__(self, name):
+        return getattr(settings, name)
+
+
+def install_live_settings(*modules):
+    """Rebind each module's `settings` name to the live proxy."""
+    proxy = LiveSettings()
+    for module in modules:
+        if module is not None:
+            module.settings = proxy
+    return proxy

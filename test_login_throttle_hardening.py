@@ -217,6 +217,12 @@ def test_redis_lockout_expiry(redis_client):
 # ------------------------------------------------------------------ HTTP level
 def _boot(with_redis, command=None, window_seconds="900", max_email="8", max_ip="30"):
     directory = tempfile.mkdtemp()
+    # Other modules point these at dead mocks at import time ("https://mock.invalid").
+    # This fixture must not inherit them or an unrelated HTTPS call is attempted
+    # mid-test; the with_redis case injects its own client explicitly.
+    for stale in ("UPSTASH_REDIS_REST_URL", "UPSTASH_REDIS_REST_TOKEN",
+                  "TURSO_DATABASE_URL", "TURSO_AUTH_TOKEN"):
+        os.environ.pop(stale, None)
     os.environ.update({
         "DB_PATH": os.path.join(directory, "calls.db"),
         "TENANCY_DB_PATH": os.path.join(directory, "tenancy.db"),
@@ -242,9 +248,12 @@ def _boot(with_redis, command=None, window_seconds="900", max_email="8", max_ip=
     config_module.settings.LOGIN_THROTTLE_WINDOW_SECONDS = int(window_seconds)
     # Other modules hold their own reference to a settings object. TenancyService
     # builds the throttle from the one the bridge imported, so point every live
-    # module at this fixture's settings rather than assuming a reload reached them.
+    # module at the live-config proxy rather than a concrete object: a concrete
+    # object outlives this fixture, whose temp directory is deleted on teardown, and
+    # later modules then open a database path that no longer exists.
     import tenancy_bridge as _bridge
-    _bridge.settings = config_module.settings
+    from config import install_live_settings
+    install_live_settings(_bridge)
 
     store = SQLiteStore(os.environ["TENANCY_DB_PATH"])
     tenant = Tenant(id="ten_thr", legal_name="Thr", display_name="Thr",

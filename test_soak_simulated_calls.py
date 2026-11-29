@@ -35,8 +35,12 @@ def soak_world():
         module, tenants, service = build(Path(directory.name), command)
         import config as _config, database as _database, telephony as _telephony
         import voice_engine as _ve, tenancy_bridge as _tb
-        for _mod in (_database, _telephony, _ve, _tb):
-            _mod.settings = _config.settings
+        # Rebind to the live-config proxy, not to a concrete object: a concrete
+        # object survives this fixture, whose temp directory is deleted on teardown,
+        # and every later module in the process then opens a database path that no
+        # longer exists.
+        from config import install_live_settings
+        install_live_settings(_database, _telephony, _ve, _tb)
         # The staging budget would refuse this call volume by design ($5 cap, $1
         # reserve = 5 calls). The soak is about endurance, so it runs with a budget
         # sized for it and the budget control itself is proven elsewhere.

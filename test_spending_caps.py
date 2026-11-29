@@ -25,8 +25,12 @@ def world():
     try:
         module, tenants, service = build(Path(directory.name), command)
         import config as _config, database as _database, telephony as _telephony, voice_engine as _ve, tenancy_bridge as _tb
-        for _mod in (_database, _telephony, _ve, _tb):
-            _mod.settings = _config.settings
+        # Rebind to the live-config proxy, not to a concrete object: a concrete
+        # object survives this fixture, whose temp directory is deleted on teardown,
+        # and every later module in the process then opens a database path that no
+        # longer exists.
+        from config import install_live_settings
+        install_live_settings(_database, _telephony, _ve, _tb)
         command(["SET", module.db.SCHEDULER_KEY, "1", "EX", "180"])
         from fastapi.testclient import TestClient
         client = TestClient(module.app, base_url="https://qa.invalid")

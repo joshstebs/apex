@@ -22,11 +22,15 @@ def world():
     directory = tempfile.TemporaryDirectory()
     try:
         module, tenants, service = build(Path(directory.name), command)
-        # Other test modules in the same process leave older config objects bound in
-        # sibling modules. Point them at the settings this fixture just built.
-        import config as _config, database as _database, telephony as _telephony, voice_engine as _ve, tenancy_bridge as _tb
-        for _mod in (_database, _telephony, _ve, _tb):
-            _mod.settings = _config.settings
+        # Consumer modules bind `settings` at import, so a config built by this
+        # fixture would otherwise be ignored by the siblings that another test module
+        # already imported. Rebind them to the live-config proxy rather than a
+        # concrete object: a concrete object would outlive this fixture (the temp
+        # directory is deleted on teardown) and leave every later test pointing at a
+        # database path that no longer exists.
+        from config import install_live_settings
+        import database as _database, telephony as _telephony, voice_engine as _ve, tenancy_bridge as _tb
+        install_live_settings(_database, _telephony, _ve, _tb)
         command(["SET", module.db.SCHEDULER_KEY, "1", "EX", "180"])
         client = TestClient(module.app, base_url="https://qa.invalid")
         with client:

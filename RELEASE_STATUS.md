@@ -41,8 +41,10 @@ Beyond the patch:
 - The SQLite update path uses a shared column allowlist; it previously interpolated dict
   keys into SQL with none (an injected column expression was accepted before the fix).
 - The voicemail fallback writes a tenant message row instead of only flagging the call.
-- The proxy peer is the Docker bridge gateway, verified through the public hostname: a
-  client-supplied `X-Forwarded-For` does not reset either login limit.
+- The proxy peer the image trusts is the Docker bridge gateway, and `trusted_proxy.py`
+  adds a host allowlist for webhook URL reconstruction. **The running container
+  overrides the peer to `127.0.0.1`, so the deployed throttle is still one shared
+  bucket** — see the Trusted proxy row below and the owner action it names.
 - Python is declared 3.12 everywhere.
 
 ## Login throttling (Codex audit, build `6eb2c62`)
@@ -89,17 +91,50 @@ Measured in the deployed ARM64 image and against the running staging build.
 Playwright cannot run on this Android host, so browser checks run on the Oracle host and
 in CI. `compileall` clean; benchmark gate passes.
 
+### Final reconciliation run (this pass)
+
+The full suite now passes **in one process**, not only when each file is isolated:
+
+```
+python -m pytest --ignore=qa/test_commercial.py --ignore=qa/test_tenant_contract.py
+442 passed, 0 failed, 0 errors
+```
+
+Four defects were fixed to get there, none caused by the Phase 2 patch itself:
+
+| Defect | Cause | Fix |
+| --- | --- | --- |
+| 4 combined-run failures in `test_tenancy_flag.py` | `database.py`/`tenancy_bridge.py` bound `from config import settings` at import, so `importlib.reload(config)` in another suite left them on a stale object pointing at a deleted temp path | `config.LiveSettings` proxy + `install_live_settings`; consumers read the live object |
+| Same, recurring | Test fixtures rebound `_mod.settings = _config.settings`, assigning a concrete object over the proxy, which then outlived its temp directory | Fixtures use `install_live_settings` |
+| `test_signalwire_elevenlabs_setup.py` failed collection | Module-level asserts inherited `RECEPTIONIST_ENABLED=true` and another DID from a sibling module | Converted to a test that pins its own environment |
+| 2 remaining flag failures | `UPSTASH_REDIS_REST_URL="https://qa-redis.invalid"` leaked from fixtures into later modules | Cleared in `_boot`; test pins every value it asserts on |
+
+Also added, addressing the audit's remaining items:
+
+- **Atomic login-attempt reservation** (`tenancy/throttle.py:reserve_attempt`): the
+  attempt is counted *before* the password is judged, removing the check-then-act
+  window where concurrent guesses all pass `blocked_for` before any records a
+  failure. `tenant_api.py` uses it and no longer double-counts on failure.
+- **Bounded credentials** (`tenant_api.py`): email ≤ 254 and password ≤ 1024 octets,
+  refused with 422 before PBKDF2, so an oversized body cannot burn hashing CPU.
+- **Proxy boundary pinned** (`test_proxy_boundary.py`): fails if the image ever sets a
+  wildcard, trusts `127.0.0.1` instead of the bridge, or the doc re-advertises `*`.
+- Corrected `docs/DEPLOYMENT.md`, which still claimed `--forwarded-allow-ips *`.
+
 ## Deployed build (verified this pass)
 
 | Item | Value |
 | --- | --- |
-| Commit | `ead9955` (PR #22 head; image labels `b9910a7`, the commit before its docs-only change) |
-| Identity evidence | `/app/{app,config,database,tenancy_bridge,telephony,voice_engine}.py` hashes match PR #22 head byte-for-byte |
-| Image | `apexvoice:phase2` `sha256:3a48349ea6e1…`, linux/arm64, `org.opencontainers.image.revision` present |
-| Container | `apexvoice-staging` — healthy, **0 restarts**, 768 MB / 0.75 CPU, non-root `apex`, 38.7 MiB (5%) used |
-| Volume | `apexvoice-data` → `/data`; `voice_agents.db` predates the container, so state survives redeploy |
-| Staging URL | `https://important-berkeley-trip-practice.trycloudflare.com` (rotates — see blocker 3) |
-| Permanent URL | `apex-staging.harbourandmain.com` — still no DNS/ingress |
+| Deployed revision | `767376a` (`apexvoice:phase2-fix`, image label `org.opencontainers.image.revision`) |
+| PR #22 head | `96c6099` — three docs-only commits ahead of the deployed code |
+| Image | `apexvoice:phase2-fix` `sha256:3a48349ea6e1…`, linux/arm64 |
+| Container | `apexvoice-staging` — healthy, **0 restarts**, 768 MB / 0.75 CPU, non-root `apex` |
+| Volume | `apexvoice-data` → `/data`; state survives redeploy |
+| Staging URL | `https://important-berkeley-trip-practice.trycloudflare.com` **and** `https://languages-dsc-sides-protein.trycloudflare.com` — two live quick tunnels, see blocker 3 |
+| Permanent URL | `apex-staging.harbourandmain.com` — still no DNS record |
+
+The deployed code was confirmed by hashing `/app/*.py` against git objects, because the
+service itself exposes no build block (blocker 9).
 
 ## Phase 2 reconciliation against the deployed build
 
@@ -110,7 +145,7 @@ in CI. `compileall` clean; benchmark gate passes.
 | Usage reconciliation | **Resolved** — `record_call_once` is idempotent per call id, corrects a provisional duration on carrier report, and queues failed writes on `apex:usage_pending` for retry. |
 | Tenant isolation | **Resolved at HTTP level** — 12/12 contract tests unskipped, six package suites, identical 401/404 bodies. Concurrency under live traffic unproven. |
 | Rollback behaviour | **Documented, not changed** — `TENANCY_ENABLED` still gates voice routing only; verified live (`/api/tenants/*` → 401 with the flag off). Now defended in `docs/TENANCY_FLAG.md`. |
-| Trusted proxy | **Not implemented** — no peer/proxy setting exists; throttling uses `request.client.host` only and webhook URL reconstruction still trusts forwarded headers. See blocker 5. |
+| Trusted proxy | **Fixed in code, broken in the running deploy.** The image sets `APEX_FORWARDED_ALLOW_IPS=172.17.0.1` (the Docker bridge cloudflared connects from), and `trusted_proxy.py` (PR #24) adds a host allowlist as a second layer. But the current container was started with `-e APEX_FORWARDED_ALLOW_IPS=127.0.0.1`, which overrides it; uvicorn then distrusts the bridge peer and every client collapses to `172.17.0.1`. Reproduced: 30 failed logins from anywhere get an unrelated email a 429. **Owner action: restart the container without that override.** Pinned by `test_proxy_boundary.py`. |
 | Deployment records | **Resolved** — rollback file now names generations by commit rather than bare digests. |
 | Image commit metadata | **Partial** — label present, but `/api/health` exposes no `build` block, so the record's `VERIFY_AFTER_ROLLBACK` command raises `KeyError: 'build'`. |
 | Customer dashboard | **Functional** — pages serve 200, login throttle returns 429 after 8 failures, no secrets in the public HTML. |

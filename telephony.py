@@ -12,7 +12,9 @@ import urllib.error
 import re
 import xml.sax.saxutils as saxutils
 from typing import Dict, Any, Optional
-from config import settings
+from config import install_live_settings
+
+settings = install_live_settings()
 
 class TelephonyGateway:
     def __init__(

@@ -17,6 +17,13 @@ os.environ["CRON_SECRET"] = "test-only-scheduler-secret"
 os.environ["APEX_MAX_CALL_RESERVE_USD"] = "3.00"
 from app import app, db, settings, telephony
 
+# This module drives the shared-state path, so it points the client at a mock and
+# restores the previous values afterwards. Leaving them set leaked a dead
+# "https://mock.invalid" URL into every later module in the same pytest process,
+# which then failed while trying to reach it.
+_SAVED_STORE_ENV = {name: os.environ.get(name) for name in
+                    ("UPSTASH_REDIS_REST_URL", "UPSTASH_REDIS_REST_TOKEN",
+                     "TURSO_DATABASE_URL", "TURSO_AUTH_TOKEN", "VERCEL")}
 settings.UPSTASH_REDIS_REST_URL = "https://mock.invalid"
 settings.UPSTASH_REDIS_REST_TOKEN = "test"
 settings.SIGNALWIRE_SIGNING_KEY = "test-signing-key"

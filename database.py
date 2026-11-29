@@ -19,7 +19,14 @@ import urllib.parse
 from datetime import datetime
 from contextlib import contextmanager
 from typing import List, Dict, Any, Optional, Tuple
-from config import settings, is_serverless_runtime
+import config as config_module
+from config import install_live_settings as _install_live_settings
+from config import is_serverless_runtime
+
+# Attribute reads resolve against the live config, so a reloaded config is honoured
+# (see config.LiveSettings). `config_module` stays imported for callers that reach
+# through this module.
+settings = _install_live_settings()
 
 # Columns a call update may write. Shared by the SQLite and shared-state paths so the
 # two cannot drift, and so a column name is never taken from an untrusted key.
