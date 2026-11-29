@@ -1673,7 +1673,7 @@ try:
             _STATUS_CODES = {
                 400: "validation_failed", 401: "unauthenticated", 403: "forbidden",
                 404: "not_found", 405: "method_not_allowed", 409: "conflict",
-                422: "validation_failed", 429: "rate_limited",
+                413: "payload_too_large", 422: "validation_failed", 429: "rate_limited",
             }
 
             @app.exception_handler(StarletteHTTPException)

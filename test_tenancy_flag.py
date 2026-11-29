@@ -88,7 +88,9 @@ def test_flag_off_does_not_disable_the_customer_api():
     for method, path in (("POST", "/api/auth/login"), ("GET", "/api/auth/session"),
                          ("GET", "/api/tenants/ten_flag")):
         response = client.request(method, path, json={} if method == "POST" else None)
-        assert response.status_code in (401, 422), (path, response.status_code)
+        # Login now validates its own body, so an empty document is 400 rather than
+        # the framework's 422. Either way it is refused without a password check.
+        assert response.status_code in (400, 401, 422), (path, response.status_code)
 
 
 def test_flag_off_uses_the_legacy_voice_path():

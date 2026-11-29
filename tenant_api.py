@@ -27,6 +27,13 @@ from tenancy.errors import (
 )
 from tenancy.rbac import PlatformOperator, TenantPrincipal, require
 
+# Bounds on the authentication request. A sign-in needs an email and a password and
+# nothing else, so anything larger is rejected before it is parsed into memory or
+# handed to password verification.
+LOGIN_MAX_EMAIL_CHARS = 254          # the RFC 5321 maximum for an address
+LOGIN_MAX_PASSWORD_CHARS = 1024      # generous for a passphrase, bounded for abuse
+LOGIN_MAX_BODY_BYTES = 8192          # the whole JSON body, not just its fields
+
 
 def _error(status, body):
     return JSONResponse(status_code=status, content=body)
@@ -87,34 +94,69 @@ def build_router(service, get_service, admin_dependency):
 
     # --- session ---------------------------------------------------------
     @router.post("/api/auth/login")
-    def login(body: dict, request: Request):
-        email = str(body.get("email") or "").strip()
-        password = str(body.get("password") or "")
+    async def login(request: Request):
+        # Read the body here rather than letting FastAPI parse it, so an oversized or
+        # malformed payload is refused before it costs anything. Declaring `body: dict`
+        # would hand the whole document to the parser first.
+        raw = await request.body()
+        if len(raw) > LOGIN_MAX_BODY_BYTES:
+            return _error(413, api_models.error_body(
+                "payload_too_large", "sign-in request body is too large"))
+        try:
+            body = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return _error(400, api_models.error_body(
+                "validation_failed", "sign-in request body must be valid JSON"))
+        if not isinstance(body, dict):
+            return _error(400, api_models.error_body(
+                "validation_failed", "sign-in request body must be a JSON object"))
+
+        email = body.get("email")
+        password = body.get("password")
+        if not isinstance(email, str) or not isinstance(password, str):
+            return _error(400, api_models.error_body(
+                "validation_failed", "email and password must be strings",
+                fields={"email" if not isinstance(email, str) else "password": "required"}))
+
+        email = email.strip()
+        # Reject an oversized field before any hashing work. Password verification cost
+        # is fixed per call, but bounding the input keeps a huge payload from being
+        # held in memory and makes the accepted shape explicit.
+        if len(email) > LOGIN_MAX_EMAIL_CHARS or len(password) > LOGIN_MAX_PASSWORD_CHARS:
+            return _error(400, api_models.error_body(
+                "validation_failed", "email or password is too long",
+                fields={"email" if len(email) > LOGIN_MAX_EMAIL_CHARS else "password": "too_long"}))
         store = get_service().store
         throttle = getattr(get_service(), "login_throttle", None)
         # Only the socket address is trusted. A proxy header is client-controlled, so using it
         # would let an attacker pick a fresh "address" for every guess.
         client_ip = request.client.host if request.client else ""
+        # Reserve BEFORE verifying. Checking first and recording after let concurrent
+        # requests all pass the limit before any of them counted a failure, and it ran
+        # the expensive password verification for every one of them.
+        reservation = None
         if throttle is not None:
-            wait = throttle.blocked_for(email, client_ip)
-            if wait:
-                # Same body whether or not the email exists, and the password is not checked.
+            reservation = throttle.reserve(email, client_ip)
+            if not reservation.allowed:
+                # Same body whether or not the email exists, and no password work is done.
                 return JSONResponse(
                     status_code=429,
                     content=api_models.error_body(
                         "rate_limited", "too many sign-in attempts, try again later"),
-                    headers={"Retry-After": str(wait), "Cache-Control": "no-store"})
+                    headers={"Retry-After": str(reservation.wait), "Cache-Control": "no-store"})
         # auth.login resolves the tenant from the user record, so a caller
         # cannot choose which tenant to log into.
         try:
             token, session, user = get_service().auth.login(email, password)
         except AuthenticationFailed:
-            if throttle is not None:
-                throttle.record_failure(email, client_ip)
+            # The attempt is already counted by the reservation; nothing to record.
             # Identical body for an unknown email and a wrong password.
             return _error(401, api_models.error_body(
                 "unauthenticated", "email or password is incorrect"))
         if throttle is not None:
+            # A correct password refunds its own attempt, so it never counts toward
+            # the limit.
+            throttle.release(reservation)
             throttle.record_success(email)
         tenant = store.get_tenant(user.tenant_id)
         return JSONResponse(api_models.login_response(token, session, user, tenant),
