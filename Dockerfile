@@ -41,9 +41,14 @@ sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout
 # Trusted proxy: only these peers may set X-Forwarded-For / X-Forwarded-Host /
 # X-Forwarded-Proto. Those headers feed the public URL used to verify SignalWire
 # webhook signatures and the client address used by the login throttle, so a
-# wildcard would let any caller reach either. The default is the container's own
-# loopback peers; the publish is bound to 127.0.0.1 on the host so the tunnel is the
-# only path in. Override with APEX_FORWARDED_ALLOW_IPS when the proxy is remote.
-ENV APEX_FORWARDED_ALLOW_IPS="127.0.0.1"
+# wildcard would let any caller choose either.
+#
+# The default is the Docker bridge gateway, because that is where the tunnel
+# actually arrives from: the container is published on the host's 127.0.0.1, so
+# cloudflared connects through the bridge (172.17.0.1), not container loopback. A
+# default of 127.0.0.1 would distrust every proxied request and collapse all
+# clients onto one address, which makes the per-address login limit useless.
+# Override with APEX_FORWARDED_ALLOW_IPS when the proxy sits elsewhere.
+ENV APEX_FORWARDED_ALLOW_IPS="172.17.0.1"
 
-CMD ["sh", "-c", "exec uvicorn app:app --host 0.0.0.0 --port 8000 --proxy-headers --forwarded-allow-ips \"${APEX_FORWARDED_ALLOW_IPS:-127.0.0.1}\""]
+CMD ["sh", "-c", "exec uvicorn app:app --host 0.0.0.0 --port 8000 --proxy-headers --forwarded-allow-ips \"${APEX_FORWARDED_ALLOW_IPS:-172.17.0.1}\""]
