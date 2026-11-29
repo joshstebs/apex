@@ -148,3 +148,53 @@ def test_cad_ceiling_is_recorded_and_matches_the_pilot_plan():
     plan = (REPO / "docs" / "LIVE_PILOT_PROPOSAL.md").read_text()
     assert "10" in plan
     assert "CAD" in plan
+
+
+# ---------------------------------------------------------------------------
+# 3. The ceiling must cover ALL provider charges
+# ---------------------------------------------------------------------------
+
+# Audited all-in rate from voice/cost_model.json meta.audit_reference.
+AUDITED_CAD_PER_MINUTE = 0.135
+
+
+def _debited_usd_per_minute():
+    """What the budget actually debits per minute (what settlement books)."""
+    from voice_engine import VoiceEngine
+    one_minute = VoiceEngine.calculate_call_cost(60, provider="signalwire")
+    return one_minute["cost_total"]
+
+
+def test_debited_cost_covers_every_provider_line():
+    """Settlement must book telephony, STT, LLM and TTS -- not just some."""
+    from voice_engine import VoiceEngine
+    one = VoiceEngine.calculate_call_cost(60, provider="signalwire")
+    for line in ("cost_telephony", "cost_stt", "cost_llm", "cost_tts"):
+        assert one[line] > 0, f"{line} is zero, so a provider charge is not costed"
+    component_sum = (one["cost_telephony"] + one["cost_stt"]
+                     + one["cost_llm"] + one["cost_tts"])
+    assert abs(component_sum - one["cost_total"]) < 1e-6
+
+
+def test_debited_rate_is_not_below_the_audited_rate():
+    """The enforced charge must not understate audited cost.
+
+    This is a REAL, UNRESOLVED GAP, pinned here so it cannot be forgotten.
+
+    calculate_call_cost books 0.0268 USD/min (0.0364 CAD at 1.36). The audited
+    all-in model is 0.135 CAD/min = 0.0993 USD at 1.36. The budget therefore
+    under-debits by about 3.7x, which means the $5.00 CAD ceiling admits roughly
+    133 minutes rather than the 36 minutes it is supposed to cap at.
+
+    When the cost model is corrected to the audited rate, this test flips to
+    passing and should be deleted (its purpose is served). Until then it is a
+    deliberate failure marker for release approval.
+    """
+    debited = _debited_usd_per_minute()
+    audited_usd = AUDITED_CAD_PER_MINUTE / 1.36
+    assert debited >= audited_usd * 0.999, (
+        f"settlement books {debited:.4f} USD/min but the audited all-in cost is "
+        f"{audited_usd:.4f} USD/min ({AUDITED_CAD_PER_MINUTE} CAD/min). The CAD "
+        f"ceiling is expressed in the wrong unit basis, so real spend can reach "
+        f"~{audited_usd/debited:.1f}x the approved cap before admission stops."
+    )
