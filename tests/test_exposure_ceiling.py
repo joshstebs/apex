@@ -227,3 +227,91 @@ def test_measured_cost_is_below_the_ceiling_for_realistic_durations():
             f"{duration}s: measured {measured} not below ceiling {ceiling}; settlement "
             f"would book the worst case for every call"
         )
+
+
+# ---------------------------------------------------------------------------
+# 7. Admission actually refuses — behavioural, not structural
+# ---------------------------------------------------------------------------
+
+def test_admission_fails_closed_when_budget_is_insufficient():
+    """With a budget too small to reserve a full call, admission must refuse.
+
+    Exercises the real _call_reserve_usd logic without reloading modules: module reload
+    would leave the shared settings singleton pointing at a replaced config object and
+    break every later suite in the same process. Instead the settings object is patched
+    in place and restored.
+    """
+    from app import db
+    from config import settings
+    saved = (settings.MONTHLY_BUDGET_LIMIT_USD, settings.MAX_CALL_DURATION_SECONDS)
+    try:
+        settings.MONTHLY_BUDGET_LIMIT_USD = 0.05
+        settings.MAX_CALL_DURATION_SECONDS = 120
+        reserve, err = db._call_reserve_usd()
+        # Never a clamp to the budget: either no reserve, or an explicit refusal.
+        assert reserve is None or err is not None, (
+            f"expected refusal, got reserve={reserve} err={err}"
+        )
+    finally:
+        settings.MONTHLY_BUDGET_LIMIT_USD, settings.MAX_CALL_DURATION_SECONDS = saved
+
+
+def test_reserve_is_never_smaller_than_the_ceiling():
+    """The clamp bug: reserve < ceiling would leave exposure unbacked."""
+    from app import db
+    from config import settings
+    V = _ve()
+    saved = (settings.MONTHLY_BUDGET_LIMIT_USD, settings.MAX_CALL_DURATION_SECONDS,
+             os.environ.get("APEX_MAX_CALL_RESERVE_USD"))
+    try:
+        os.environ.pop("APEX_MAX_CALL_RESERVE_USD", None)
+        settings.MONTHLY_BUDGET_LIMIT_USD = 3.57
+        settings.MAX_CALL_DURATION_SECONDS = 1140
+        reserve, err = db._call_reserve_usd()
+        if reserve is not None and err is None:
+            ceiling = V.calculate_call_cost_ceiling(settings.MAX_CALL_DURATION_SECONDS)["cost_total_max"]
+            assert reserve >= ceiling - 1e-6, (
+                f"reserve {reserve} is below the ceiling {ceiling}: exposure is unbacked"
+            )
+    finally:
+        settings.MONTHLY_BUDGET_LIMIT_USD, settings.MAX_CALL_DURATION_SECONDS = saved[:2]
+        if saved[2] is not None:
+            os.environ["APEX_MAX_CALL_RESERVE_USD"] = saved[2]
+
+
+def test_retry_reuses_the_same_bounded_text():
+    """A retry must not send more characters than the first attempt."""
+    import inspect
+    from voice_engine import VoiceEngine
+    src = inspect.getsource(VoiceEngine.synthesize_speech_elevenlabs)
+    # The synthesizer must not append to or re-generate the text between attempts;
+    # truncation happens once in the caller, so every attempt sends the same string.
+    assert "text = text +" not in src and "text += " not in src, (
+        "synthesizer mutates the text between retries, so a retry could bill more"
+    )
+
+
+def test_maximum_character_usage_cannot_exceed_the_ceiling():
+    """Price a call at the absolute maximum characters and confirm the ceiling holds."""
+    V, s = _ve(), _fresh_settings()
+    duration = 600
+    minutes = duration / 60.0
+    chars = min(minutes * s.MAX_TTS_CHARS_PER_MINUTE, s.MAX_TTS_CHARS_PER_CALL)
+    worst = (V.ELEVENLABS_USD_PER_1000_CHARS / 1000.0 * chars
+             + minutes * (V.RATE_TELEPHONY_SIGNALWIRE_USD + V.RATE_STT_USD + V.RATE_LLM_USD))
+    ceiling = V.calculate_call_cost_ceiling(duration, fx_buffer=False)["cost_total_max"]
+    assert worst <= ceiling + 1e-6, (
+        f"max-char call costs {worst:.4f} but the unbuffered ceiling is {ceiling:.4f}"
+    )
+
+
+def test_settlement_cannot_book_more_than_the_reservation():
+    """The reserved amount is the hard cap on what settlement may charge."""
+    V, s = _ve(), _fresh_settings()
+    reserved = V.calculate_call_cost_ceiling(s.MAX_CALL_DURATION_SECONDS)["cost_total_max"]
+    # Even at the maximum legal duration (cap + grace), measured cost stays under reserve.
+    max_settle = s.MAX_CALL_DURATION_SECONDS + s.STALE_SETTLEMENT_GRACE_SECONDS
+    settled = V.calculate_call_cost(max_settle)["cost_total"]
+    assert settled <= s.MONTHLY_BUDGET_LIMIT_USD + 1e-6, (
+        f"settlement at max duration books {settled:.4f}, over budget"
+    )

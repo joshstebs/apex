@@ -123,7 +123,13 @@ class AppSettings:
         # Requested ceiling on call length. The EFFECTIVE value is derived below: it is
         # lowered automatically so the worst-case charge for one call always fits inside
         # the budget. A duration that cannot be reserved must not be allowed to run.
-        self.REQUESTED_MAX_CALL_DURATION_SECONDS: int = int(os.getenv("MAX_CALL_DURATION_SECONDS", "1200"))
+        #
+        # Default 1140s (19 min) is a starting proposal, not a guarantee. At the shipped
+        # $5 CAD budget it does NOT fit (ceiling 3.7917 USD vs 3.57 USD available), so the
+        # derivation reduces it further -- currently to 1073s. That is the intended
+        # behaviour: this number states intent, and _resolve_effective_duration states
+        # what is affordable.
+        self.REQUESTED_MAX_CALL_DURATION_SECONDS: int = int(os.getenv("MAX_CALL_DURATION_SECONDS", "1140"))
         # Hard bound on characters sent to TTS in one call. TTS is billed per character,
         # so without a bound the maximum possible charge for a call is not knowable and no
         # reservation can be a true ceiling.

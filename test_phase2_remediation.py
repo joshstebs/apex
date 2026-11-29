@@ -163,13 +163,19 @@ def test_provisional_duration_is_corrected_by_the_carrier_callback(world):
     module, tenants, service, client, command = world
     alpha = tenants["a"]["tenant"]
     _inbound(client, "CA-p2-1001")
-    assert module.apply_call_settlement("CA-p2-1001", 1500, "stale_estimate") == "released"
+    # The settlement ceiling is cap + grace and the cap is now DERIVED from the budget
+    # (config._resolve_effective_duration), so it is not the old fixed 1200s. Derive the
+    # provisional figure from the live ceiling instead of hardcoding 1500s, which a
+    # smaller cap now correctly rejects.
+    ceiling = module.settings.MAX_CALL_DURATION_SECONDS + module.settings.STALE_SETTLEMENT_GRACE_SECONDS
+    provisional = min(1500, ceiling)
+    assert module.apply_call_settlement("CA-p2-1001", provisional, "stale_estimate") == "released"
     summary = service.usage.summary(alpha.id)
-    assert summary["call_count"] == 1 and summary["used_minutes"] == 25.0
+    assert summary["call_count"] == 1 and summary["used_minutes"] == round(provisional / 60.0, 2)
     assert _complete(client, "CA-p2-1001", 600).status_code == 200
     summary = service.usage.summary(alpha.id)
     assert summary["call_count"] == 1 and summary["used_minutes"] == 10.0
-    module.apply_call_settlement("CA-p2-1001", 1500, "stale_estimate")
+    module.apply_call_settlement("CA-p2-1001", provisional, "stale_estimate")
     assert service.usage.summary(alpha.id)["used_minutes"] == 10.0
 
 

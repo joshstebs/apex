@@ -138,10 +138,13 @@ def test_concurrent_calls_cannot_overspend_the_plan(world):
 def test_in_flight_minutes_are_reserved_not_double_counted(world):
     module, tenants, service, client, command = world
     alpha = tenants["a"]["tenant"]
-    # A generous plan admits the first call and reserves 20 minutes for it.
+    # A generous plan admits the first call and reserves the full call cap for it.
+    # The cap is derived from the budget (see config._resolve_effective_duration), not a
+    # fixed 20 minutes, so the expectation is derived here rather than hardcoded.
     service.store.get_tenant(alpha.id).plan_tier = "business"  # 800 minutes
     assert "<Gather" in _inbound(client, "CA-plan-0003").text
     remaining = service.usage.remaining_minutes(alpha.id, calls=["CA-plan-0003"])
     assert remaining is not None
     metered_only = service.usage.remaining_minutes(alpha.id)
-    assert metered_only - remaining >= 20.0, (metered_only, remaining)
+    reserved_minutes = module.settings.MAX_CALL_DURATION_SECONDS / 60.0
+    assert metered_only - remaining >= reserved_minutes - 0.01, (metered_only, remaining)
