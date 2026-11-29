@@ -309,24 +309,38 @@ class Database:
         # books the measured cost and refunds the difference, so reserving high is safe
         # while reserving low silently permits overspend.
         #
-        # Default derives from the reconciled cost model at the maximum call duration,
-        # times a safety factor, rather than a hardcoded number that drifts from reality.
+        # It is computed from calculate_call_cost_ceiling(), which bounds TTS characters,
+        # NOT from the average per-minute estimate. A margin over an average is not a
+        # ceiling: TTS is billed per character, so without a character bound the worst
+        # case is unbounded and no reservation could be a true limit.
         default_reserve = None
         try:
             from voice_engine import VoiceEngine
-            worst = VoiceEngine.calculate_call_cost(
+            ceiling = VoiceEngine.calculate_call_cost_ceiling(
                 settings.MAX_CALL_DURATION_SECONDS, provider="signalwire")
-            default_reserve = round(
-                worst["cost_total"] * VoiceEngine.RESERVE_SAFETY_FACTOR, 2)
+            default_reserve = ceiling["cost_total_max"]
         except Exception:
             default_reserve = None  # fall through to the static default below
+        budget = settings.MONTHLY_BUDGET_LIMIT_USD
+        # If the worst-case charge for one full-length call exceeds the entire budget, a
+        # strict ceiling would refuse every call and nothing could ever start. Clamp the
+        # reservation to the budget instead: a single call may then hold the whole cap,
+        # so concurrency collapses to one, which is safe. The residual risk is that such
+        # a call actually reaches worst case and overruns by the difference; that is a
+        # CONFIGURATION mismatch (MAX_CALL_DURATION_SECONDS too high for the cap), so it
+        # is surfaced as an ops error rather than silently ignored.
+        if default_reserve is not None and budget > 0 and default_reserve > budget:
+            try:
+                self.note_ops_error("reserve_exceeds_budget")
+            except Exception:
+                pass
+            default_reserve = budget
         try:
             reserve = float(os.getenv("APEX_MAX_CALL_RESERVE_USD",
                                       str(default_reserve if default_reserve else 3.00)))
         except (TypeError, ValueError):
             return None, "Invalid call budget reservation"
         # Fail closed if a full-duration call cannot fit the configured budget reserve.
-        budget = settings.MONTHLY_BUDGET_LIMIT_USD
         if not math.isfinite(reserve) or not math.isfinite(budget) or not 0 < reserve <= budget:
             return None, "Invalid call budget reservation"
         return reserve, None

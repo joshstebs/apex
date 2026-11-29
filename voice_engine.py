@@ -237,9 +237,45 @@ class VoiceEngine:
     RATE_TTS_FALLBACK_USD = 0.001
     # Multiplier applied when computing the amount to RESERVE at admission. Settlement
     # books the measured cost, so a reservation that is too high is refunded, while one
-    # that is too low silently overspends the cap. 1.25 covers provider rounding and
-    # request-to-request variation in character count without double-counting.
+    # that is too low silently overspends the cap.
+    #
+    # IMPORTANT: this is a margin over an AVERAGE estimate, not a ceiling. It cannot by
+    # itself bound the worst case, because TTS cost scales with characters spoken and
+    # nothing caps those. Use calculate_call_cost_ceiling() for the reserve, which uses
+    # the per-call character bound and the high chars/minute figure.
     RESERVE_SAFETY_FACTOR = 1.25
+
+    @staticmethod
+    def calculate_call_cost_ceiling(duration_seconds: int, provider: str = "signalwire",
+                                   tts_provider: str = "elevenlabs") -> Dict[str, float]:
+        """Upper bound on what a call of this duration can possibly cost.
+
+        Unlike calculate_call_cost, this uses the MAXIMUM characters per minute and caps
+        TTS characters at MAX_TTS_CHARS_PER_CALL. That makes it a true bound: no plausible
+        caller behaviour can exceed it, so it is safe to withhold as a reservation.
+
+        The two figures are deliberately different. The expected charge drives estimates
+        and reporting; the ceiling drives reservation. Using the average for reservation
+        is what allowed real spend to run past the approved cap.
+        """
+        from config import settings
+        minutes = max(duration_seconds / 60.0, 0.1)
+        chars = min(minutes * settings.MAX_TTS_CHARS_PER_MINUTE,
+                    settings.MAX_TTS_CHARS_PER_CALL)
+        if tts_provider == "elevenlabs":
+            tts_total = VoiceEngine.ELEVENLABS_USD_PER_1000_CHARS / 1000.0 * chars
+        else:
+            tts_total = minutes * VoiceEngine.RATE_TTS_FALLBACK_USD
+        other = (VoiceEngine.RATE_TELEPHONY_SIGNALWIRE_USD
+                 if provider == "signalwire" else VoiceEngine.RATE_TELEPHONY_OTHER_USD)
+        other += VoiceEngine.RATE_STT_USD + VoiceEngine.RATE_LLM_USD
+        total = round(minutes * other + tts_total, 4)
+        return {
+            "minutes": round(minutes, 2),
+            "chars_bounded": round(chars, 1),
+            "cost_tts_max": round(tts_total, 4),
+            "cost_total_max": total,
+        }
 
     @staticmethod
     def calculate_call_cost(duration_seconds: int, provider: str = "signalwire", tts_provider: str = "elevenlabs") -> Dict[str, float]:

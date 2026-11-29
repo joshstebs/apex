@@ -121,6 +121,17 @@ class AppSettings:
         # Name spoken as the owner on the single-business line only. Tenant calls never use it.
         self.RECEPTIONIST_OWNER_NAME: str = os.getenv("RECEPTIONIST_OWNER_NAME", "Josh Stebs")
         self.MAX_CALL_DURATION_SECONDS: int = int(os.getenv("MAX_CALL_DURATION_SECONDS", "1200"))  # 20 minutes, webhook-level guard only
+        # Hard bound on characters sent to TTS in one call. TTS is billed per character,
+        # so without a bound the maximum possible charge for a call is not knowable and no
+        # reservation can be a true ceiling. 30,000 chars is roughly 70 minutes of speech
+        # at a natural 425 chars/min, so it cannot bind on a normal 20-minute call; it
+        # exists to make the worst case finite, not to shape normal usage.
+        self.MAX_TTS_CHARS_PER_CALL: int = max(1000, int(os.getenv("MAX_TTS_CHARS_PER_CALL", "30000")))
+        # Upper bound on characters per call-minute used for the reserve CEILING (the
+        # average 425 is used for the expected charge). A fast talker or long prompts push
+        # past the average; the ceiling must use the high figure or the reservation is an
+        # estimate rather than a bound.
+        self.MAX_TTS_CHARS_PER_MINUTE: int = max(int(os.getenv("MAX_TTS_CHARS_PER_MINUTE", "900")), 1)
         try:
             grace = int(os.getenv("STALE_SETTLEMENT_GRACE_SECONDS", "300"))
         except (TypeError, ValueError):

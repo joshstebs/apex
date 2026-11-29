@@ -190,8 +190,19 @@ def test_memory_store_prunes_expired_entries_to_make_room():
 
 def test_capacity_exhaustion_fails_closed_over_http():
     module, _client, service = _boot()
-    service.login_throttle.backend._max_entries = 1
-    service.login_throttle.backend._counts.clear()
+    from tenancy.throttle import MemoryBackend
+    # Force the in-memory backend. TenancyService(client=None) does NOT mean "no Redis":
+    # it falls through to build_tenant_client(), which returns a real client whenever
+    # redis_available() is true. A sibling suite that points UPSTASH_REDIS_REST_URL at a
+    # test server therefore silently swaps in RedisBackend, which has no _counts, and
+    # this test fails on the attribute rather than on capacity. Asserting the backend
+    # type makes the isolation explicit instead of order-dependent.
+    if not isinstance(service.login_throttle.backend, MemoryBackend):
+        service.login_throttle.backend = MemoryBackend()
+    backend = service.login_throttle.backend
+    assert isinstance(backend, MemoryBackend)
+    backend._max_entries = 1
+    backend._counts.clear()
     # Occupy the only slot with a different account's active protection.
     service.login_throttle.reserve("occupied@x.invalid", "10.9.9.9")
     client = TestClient(module.app, base_url="https://qa.invalid",
