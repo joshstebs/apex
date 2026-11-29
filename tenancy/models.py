@@ -393,6 +393,9 @@ class UsageRecord(_Record):
     # "carrier" once the carrier reported the billed duration, "provisional" for an estimate
     # (stale sweep or manual settlement) that a later carrier callback may correct.
     source: str = ""
+    # Monotonic write marker (epoch seconds). A replay older than the stored record must
+    # not replace it, so a retried queue entry cannot undo a newer carrier figure.
+    recorded_at: float = 0.0
 
 
 @dataclass

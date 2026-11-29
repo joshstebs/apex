@@ -11,6 +11,7 @@ rounded up to the next whole minute.
 
 import hashlib
 import math
+import time
 from datetime import datetime, timezone
 
 from .errors import PlanLimitReached
@@ -82,16 +83,25 @@ class UsageMeter:
         return "use_c_" + hashlib.sha256(str(call_id).encode("utf-8")).hexdigest()[:24]
 
     def record_call_once(self, tenant_id, call_id, duration_seconds, source="carrier",
-                         period=None, tts_characters=0, stt_seconds=0.0):
+                         period=None, tts_characters=0, stt_seconds=0.0, recorded_at=None):
         """Record a finished call exactly once, correcting a provisional duration.
 
-        Returns "recorded", "corrected" or "unchanged". The row id comes from the call id, so
-        replaying the same settlement is a no-op. A provisional estimate (stale sweep or
-        manual settlement) is replaced when the carrier later reports the real duration. A
-        carrier figure is never overwritten by a provisional one.
+        Returns "recorded", "corrected", "unchanged" or "stale".
+
+        Ordering matters as much as idempotency. Three writers can touch one call's usage:
+        the live carrier callback, a provisional stale sweep, and a retry of a queued entry
+        that was written earlier. Two rules keep the newest correct value:
+
+        - a provisional figure never replaces a carrier figure; and
+        - a write stamped older than the stored record never replaces it, so a retried queue
+          entry cannot undo a newer carrier callback.
+
+        `recorded_at` defaults to now. Callers replaying a queued entry must pass the queue
+        entry's own timestamp so the ordering rule can take effect.
         """
         if source not in ("carrier", "provisional"):
             raise ValueError("source must be carrier or provisional")
+        stamp = float(recorded_at) if recorded_at is not None else time.time()
         minutes = float(math.ceil(max(0.0, duration_seconds) / 60.0))
         record_id = self.call_usage_id(call_id)
         existing = self.store.get_record(tenant_id, "usage", record_id)
@@ -99,15 +109,20 @@ class UsageMeter:
             record = UsageRecord(
                 id=record_id, tenant_id=tenant_id, call_id=call_id,
                 period=period or current_period(), minutes=minutes, calls=1,
-                tts_characters=int(tts_characters), stt_seconds=float(stt_seconds), source=source)
+                tts_characters=int(tts_characters), stt_seconds=float(stt_seconds),
+                source=source, recorded_at=stamp)
             self.store.put_record("usage", record)
             return "recorded"
         if existing.source == "carrier" and source != "carrier":
             return "unchanged"
+        # A stale replay must not roll back a newer record.
+        if float(getattr(existing, "recorded_at", 0) or 0) > stamp:
+            return "stale"
         if existing.minutes == minutes and existing.source == source:
             return "unchanged"
         existing.minutes = minutes
         existing.source = source
+        existing.recorded_at = stamp
         self.store.update_record(tenant_id, "usage", existing)
         return "corrected"
 

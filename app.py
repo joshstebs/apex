@@ -188,9 +188,12 @@ def _usage_period_for(call: Dict[str, Any]) -> str:
 
 
 def _apply_pending_usage(service, entry: Dict[str, Any]) -> str:
+    # Pass the entry's own timestamp: a queue entry written before a newer carrier
+    # callback must not overwrite that callback's figure when it is retried.
     return service.usage.record_call_once(
         entry["tenant_id"], entry["call_id"], int(entry["seconds"]),
-        source=entry["source"], period=entry.get("period"))
+        source=entry["source"], period=entry.get("period"),
+        recorded_at=entry.get("recorded_at"))
 
 
 def finalize_tenant_call(call: Optional[Dict[str, Any]], duration: int, source: str = "carrier") -> None:
@@ -211,17 +214,17 @@ def finalize_tenant_call(call: Optional[Dict[str, Any]], duration: int, source: 
         "tenant_id": tenant_id, "call_id": call_id, "seconds": int(duration),
         "source": "carrier" if source == "carrier" else "provisional",
         "period": _usage_period_for(call), "attempts": 0,
+        # Stamped when queued, so a later retry can be recognised as stale.
+        "recorded_at": time.time(),
     }
     client = getattr(service, "client", None)
     queued = False
     if client is not None:
         try:
-            # A carrier figure replaces a provisional one that is still waiting for retry.
-            field = f"{call_id}"
-            existing = client.hget(USAGE_PENDING_KEY, field)
-            if not existing or entry["source"] == "carrier" or json.loads(existing).get("source") != "carrier":
-                client.hset(USAGE_PENDING_KEY, field, json.dumps(entry))
-            queued = True
+            # Queue the intent atomically, so two writers cannot interleave a read and a
+            # write and leave the older intent in place. Rules: a carrier figure beats a
+            # provisional one, and within the same source the newer stamp wins.
+            queued = _queue_usage_intent(client, call_id, entry)
         except Exception as exc:
             log_ops_failure("tenant usage queue", exc)
     try:
@@ -238,6 +241,39 @@ def finalize_tenant_call(call: Optional[Dict[str, Any]], duration: int, source: 
                           max_concurrent=tenant_concurrency_limit(tenant_id)).release(tenant_id, call_id)
     except Exception as exc:
         log_ops_failure("tenant slot release", exc)
+
+
+_QUEUE_USAGE_SCRIPT = """
+local raw = redis.call('HGET', KEYS[1], ARGV[1])
+if raw then
+  local ok, existing = pcall(cjson.decode, raw)
+  if ok and type(existing) == 'table' then
+    local new_src, old_src = ARGV[3], existing['source']
+    local new_at = tonumber(ARGV[4]) or 0
+    local old_at = tonumber(existing['recorded_at']) or 0
+    -- A newer carrier figure always wins; a provisional never replaces a carrier.
+    if old_src == 'carrier' and new_src ~= 'carrier' then return 0 end
+    if old_src == new_src and old_at > new_at then return 0 end
+  end
+end
+redis.call('HSET', KEYS[1], ARGV[1], ARGV[2])
+return 1
+"""
+
+
+def _queue_usage_intent(client, call_id: str, entry: Dict[str, Any]) -> bool:
+    """Store the usage intent for a call, keeping only the newest/best one.
+
+    Runs as one Lua script so two settlement paths cannot interleave a read and a
+    write. Returns True when this caller owns the entry and should delete it after a
+    successful write.
+    """
+    result = client.eval(
+        _QUEUE_USAGE_SCRIPT,
+        [USAGE_PENDING_KEY],
+        [f"{call_id}", json.dumps(entry), entry["source"], str(entry["recorded_at"])],
+    )
+    return int(result or 0) == 1
 
 
 def reconcile_pending_usage(limit: int = 200) -> Dict[str, int]:
@@ -1223,8 +1259,10 @@ def build_operations_dashboard() -> Dict[str, Any]:
         if settings.UPSTASH_REDIS_REST_URL and settings.UPSTASH_REDIS_REST_TOKEN:
             paused = bool(db._upstash_cmd(["EXISTS", db.CALL_PAUSE_KEY]))
             scheduler = bool(db._upstash_cmd(["GET", db.SCHEDULER_KEY]))
-            holder = db._upstash_cmd(["GET", db.ACTIVE_CALL_KEY])
-            if isinstance(holder, str) and holder:
+            # In multi-slot mode the slot is a sorted set, so a single GET returns nothing.
+            slot_ids = db.active_slot_ids()
+            if slot_ids:
+                holder = slot_ids[0]
                 live = summarize_call(db.get_call(holder)) or {"id": holder, "status": "unknown"}
         recent = [row for row in (summarize_call(call) for call in db.list_recent_calls()) if row]
     except (RuntimeError, OSError, sqlite3.Error, TypeError, ValueError) as exc:
@@ -1743,20 +1781,30 @@ try:
 
     @app.post("/api/operations/pause", dependencies=[Depends(require_operations)])
     def pause_calls(response: Response):
-        # Set the flag and capture the active slot atomically with respect to admission.
+        # Set the flag and capture the active slot(s) atomically with respect to admission.
         try:
-            call_id = db._upstash_cmd([
-                "EVAL", "redis.call('SET', KEYS[1], '1'); return redis.call('GET', KEYS[2])",
-                "2", db.CALL_PAUSE_KEY, db.ACTIVE_CALL_KEY
-            ])
+            if db.multi_slot_mode():
+                captured = db._upstash_cmd([
+                    "EVAL", "redis.call('SET', KEYS[1], '1'); return redis.call('ZRANGE', KEYS[2], 0, -1)",
+                    "2", db.CALL_PAUSE_KEY, db.ACTIVE_CALL_KEY
+                ]) or []
+                call_ids = [c for c in captured if isinstance(c, str) and c]
+            else:
+                call_id = db._upstash_cmd([
+                    "EVAL", "redis.call('SET', KEYS[1], '1'); return redis.call('GET', KEYS[2])",
+                    "2", db.CALL_PAUSE_KEY, db.ACTIVE_CALL_KEY
+                ])
+                call_ids = [call_id] if call_id else []
         except RuntimeError as exc:
             raise HTTPException(status_code=503, detail="Could not verify the pause") from exc
         carrier = "no_active_call"
-        if call_id:
+        for call_id in call_ids:
             try:
-                carrier = "requested" if telephony.terminate_signalwire_call(call_id) else "unconfirmed"
+                result = "requested" if telephony.terminate_signalwire_call(call_id) else "unconfirmed"
             except (RuntimeError, ValueError, OSError):
-                carrier = "unconfirmed"
+                result = "unconfirmed"
+            # One unconfirmed termination makes the whole answer unconfirmed.
+            carrier = result if carrier in ("no_active_call", "requested") else carrier
         response.headers["Cache-Control"] = "no-store"
         return {"paused": True, "carrierTermination": carrier}
 

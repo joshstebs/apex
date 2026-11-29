@@ -117,3 +117,43 @@ def test_flag_on_refuses_an_unmapped_number():
     response = _signed(client, {"CallSid": "CA-flag-3", "From": "+12025550177", "To": DID})
     assert response.status_code == 200
     assert "not in service" in response.text
+
+
+def test_flag_off_cannot_leak_another_businesses_greeting():
+    """With tenancy off every number gets the legacy greeting, never a tenant's.
+
+    The risk this guards: turning the flag off on a migrated deployment could fall
+    back to a per-tenant greeting chosen somehow, or to a default that names a real
+    business the caller did not dial. Both would leak one business to another.
+    """
+    module = _boot(tenancy_enabled=False, tenant=True)
+    client = TestClient(module.app)
+    # A tenant exists with a distinctive greeting, and its number is mapped.
+    store = module.get_tenancy().store
+    for tenant in store.list_tenants():
+        config = store.get_config(tenant.id)
+        if config:
+            config.config["greeting"] = "LEAKED-TENANT-GREETING"
+            store.put_config(config)
+
+    response = _signed(client, {"CallSid": "CA-leak-1", "From": "+12025550177", "To": DID})
+    assert response.status_code == 200
+    assert "LEAKED-TENANT-GREETING" not in response.text, (
+        "a tenant greeting reached a call while tenancy was disabled")
+
+
+def test_flag_off_uses_the_single_business_name_not_a_tenant():
+    module = _boot(tenancy_enabled=False, tenant=True)
+    client = TestClient(module.app)
+    response = _signed(client, {"CallSid": "CA-leak-2", "From": "+12025550177", "To": DID})
+    assert response.status_code == 200
+    # The legacy template renders {{business_name}} from the single-business setting.
+    # The XML escapes "&", so compare against the escaped form rather than raw text.
+    import html
+    settings = __import__("config").settings
+    spoken = html.unescape(response.text)
+    assert settings.RECEPTIONIST_BUSINESS_NAME in spoken, spoken[:200]
+    # No tenant identity leaks into a call served by the legacy path.
+    for tenant in module.get_tenancy().store.list_tenants():
+        assert tenant.display_name not in spoken
+    assert "LEAKED-TENANT-GREETING" not in spoken

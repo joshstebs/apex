@@ -1200,8 +1200,8 @@ class Database:
 
     def count_active_calls(self) -> int:
         if settings.UPSTASH_REDIS_REST_URL and settings.UPSTASH_REDIS_REST_TOKEN:
-            holder = self._upstash_cmd(["GET", "apex:active_call_lock"])
-            return 1 if holder else 0
+            # In multi-slot mode the slots are a sorted set, so counting them matters.
+            return len(self.active_slot_ids())
         with self.get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute("SELECT COUNT(*) as cnt FROM calls WHERE status IN ('ringing', 'in-progress')")
