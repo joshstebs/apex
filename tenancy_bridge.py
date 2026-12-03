@@ -20,13 +20,18 @@ import json
 import os
 from datetime import datetime, timezone
 
-from config import settings
+import config as config_module
+from tenancy.throttle import LoginThrottle, MemoryBackend, RedisBackend
 from tenancy import (
     AuthService, PhoneMapping, SQLiteStore, TenantConfig, TenantKeySpace,
     TenantLifecycle, TenantRouter, UsageMeter, purge_tenant_keys,
     routing as tenancy_routing,
 )
 from tenancy.errors import ValidationFailed
+
+from config import install_live_settings as _install_live_settings
+
+settings = _install_live_settings()
 
 
 class RedisTenantClient:
@@ -108,6 +113,30 @@ class RedisTenantClient:
     def expire(self, key, seconds):
         return self._command(["EXPIRE", key, str(int(seconds))])
 
+    def hset(self, key, field, value):
+        return self._command(["HSET", key, field, value])
+
+    def hget(self, key, field):
+        return self._command(["HGET", key, field])
+
+    def hdel(self, key, field):
+        return self._command(["HDEL", key, field])
+
+    def hgetall(self, key):
+        """Return a dict. The REST helper yields a flat [field, value, ...] list."""
+        raw = self._command(["HGETALL", key])
+        if isinstance(raw, dict):
+            return dict(raw)
+        raw = list(raw or [])
+        return {raw[i]: raw[i + 1] for i in range(0, len(raw) - 1, 2)}
+
+    def ttl(self, key):
+        return int(self._command(["TTL", key]) or 0)
+
+    def eval(self, script, keys=(), args=()):
+        """Run one Lua script atomically. The tenancy layer uses it for multi-slot admission."""
+        return self._command(["EVAL", script, str(len(keys)), *map(str, keys), *map(str, args)])
+
 
 def redis_available() -> bool:
     return bool(settings.UPSTASH_REDIS_REST_URL and settings.UPSTASH_REDIS_REST_TOKEN)
@@ -180,11 +209,25 @@ class TenancyService:
         self.auth = AuthService(self.store, session_ttl=settings.SESSION_TTL_SECONDS)
         self.router = TenantRouter(self.store)
         self.usage = UsageMeter(self.store)
+        backend = RedisBackend(self.client) if self.client is not None else MemoryBackend()
+        self.login_throttle = LoginThrottle(
+            backend,
+            max_per_email=settings.LOGIN_MAX_FAILURES_PER_EMAIL,
+            max_per_ip=settings.LOGIN_MAX_FAILURES_PER_IP,
+            window_seconds=settings.LOGIN_THROTTLE_WINDOW_SECONDS)
         self.lifecycle = TenantLifecycle(self.store, self.auth)
 
     @property
     def enabled(self):
-        return bool(settings.TENANCY_ENABLED)
+        """Read the flag from the live config module, not an import-time copy.
+
+        The settings object is bound at import, so a process that reloads config
+        (tests, or an operator flipping the flag with a restart) would otherwise
+        keep serving the value it started with. Reading through the module keeps
+        one source of truth.
+        """
+        import config as config_module
+        return bool(config_module.settings.TENANCY_ENABLED)
 
     # --- resolution -------------------------------------------------------
     def resolve_call(self, to_number):

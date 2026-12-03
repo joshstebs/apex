@@ -58,9 +58,18 @@ curl -fsS http://127.0.0.1:8100/api/health
 ```
 
 Bind to `127.0.0.1` and publish the app through Cloudflare Tunnel rather than
-opening an inbound port. `--forwarded-allow-ips *` in the image lets
-`X-Forwarded-Proto`/`Host` rebuild the public URL that webhook signatures are
-verified against.
+opening an inbound port. The image sets `--forwarded-allow-ips` to the Docker
+bridge gateway (`172.17.0.1`), **not** a wildcard: only that peer may supply
+`X-Forwarded-Proto`/`Host`, which are what rebuild the public URL that webhook
+signatures are verified against. Trusting a wildcard would let any client choose
+the string that gets signed. Override with `APEX_FORWARDED_ALLOW_IPS` only when the
+proxy genuinely sits elsewhere, and keep the container published on loopback so the
+tunnel remains the only path in.
+
+Note: a container started with `-e APEX_FORWARDED_ALLOW_IPS=127.0.0.1` overrides the
+image default and re-breaks this — uvicorn then distrusts the bridge peer, every
+request collapses to one client address, and the per-address login limit becomes a
+single shared bucket. Leave the variable unset to keep the image default.
 
 Copy `.env.example` to `/etc/apexvoice.env` (mode `600`) and fill it in. Keep
 `APEX_HOSTED=1` and `APEX_ENVIRONMENT=staging` until the checks below pass.

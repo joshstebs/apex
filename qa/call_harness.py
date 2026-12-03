@@ -107,7 +107,7 @@ class CallHarness:
 
 
 @contextmanager
-def simulate(directory: Path, *, tts=False, hosted=False):
+def simulate(directory: Path, *, tts=False, hosted=False, monthly_budget_cad="5.00"):
     # Remove host configuration before the first application import.
     env = {
         "DB_PATH": str(directory / "calls.db"),
@@ -126,6 +126,7 @@ def simulate(directory: Path, *, tts=False, hosted=False):
         "APEX_OPERATIONS_TOKEN": OPERATIONS,
         "CRON_SECRET": SCHEDULER,
         "APEX_MAX_CALL_RESERVE_USD": "1",
+        "MONTHLY_BUDGET_LIMIT_CAD": monthly_budget_cad,
         "RECEPTIONIST_ENABLED": "true",
     }
     with ExitStack() as stack:
@@ -136,6 +137,7 @@ def simulate(directory: Path, *, tts=False, hosted=False):
         fresh = import_module("config").AppSettings()
         stack.enter_context(patch.dict(vars(module.settings), vars(fresh), clear=True))
         stack.enter_context(patch.object(module, "db", module.Database(fresh.DB_PATH)))
+        stack.enter_context(patch.object(module, "usage_ledger", module.UsageLedger(module.db)))
         stack.enter_context(patch.object(module, "telephony", module.TelephonyGateway()))
         stack.enter_context(patch.object(module, "voice_engine", module.VoiceEngine()))
         module.seed_default_assistants()

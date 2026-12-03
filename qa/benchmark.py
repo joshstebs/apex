@@ -57,7 +57,9 @@ def call_turn(harness, index):
 def run(args):
     install_egress_guard()
     with tempfile.TemporaryDirectory(prefix="apex-bench-") as temp:
-        with simulate(Path(temp), tts=True) as harness:
+        # This is a synthetic throughput run, so use a roomy fixture budget to
+        # measure many settled calls without changing the production CAD ceiling.
+        with simulate(Path(temp), tts=True, monthly_budget_cad="1000.00") as harness:
             harness.provider_delays_ms.update(llm=args.llm_ms, tts=args.tts_ms)
             for index in range(5):
                 call_turn(harness, index)

@@ -9,7 +9,9 @@ import time
 import urllib.request
 import urllib.error
 from typing import Dict, Any, List, Optional, Tuple
-from config import settings
+from config import install_live_settings
+
+settings = install_live_settings()
 
 class VoiceEngine:
     def __init__(self, hf_token: str = None, elevenlabs_key: str = None):
@@ -149,10 +151,29 @@ class VoiceEngine:
         text: str,
         voice_id: Optional[str] = None,
         stability: float = 0.5,
-        similarity_boost: float = 0.75
+        similarity_boost: float = 0.75,
+        usage=None,
+        call_id: Optional[str] = None,
     ) -> Optional[bytes]:
+        """Synthesize speech. Returns None on any failure.
+
+        usage/call_id: when provided, the character count is recorded BEFORE the request
+        is sent. A provider can bill a synthesis whose response fails or times out, so
+        recording after a success would undercount exactly the cases that cost money.
+        Every attempt records, so a retry increments again -- a retry is billable too.
+        """
         if not self.elevenlabs_key or not self.elevenlabs_key.strip():
             return None
+
+        if usage is not None and call_id:
+            try:
+                if not usage.record_tts_dispatch(call_id, len(text)):
+                    return None
+            except Exception:
+                # A billable request without an accounting record defeats the reserve.
+                # The caller falls back to carrier speech when synthesis returns None.
+                print("[Apex] TTS usage accounting unavailable; refusing dispatch")
+                return None
 
         voice = voice_id or settings.ELEVENLABS_DEFAULT_VOICE_ID
         url = f"https://api.elevenlabs.io/v1/text-to-speech/{voice}"
@@ -216,14 +237,117 @@ class VoiceEngine:
             {"voice_id": "TxGEqnHWrfWFTfGW9XjX", "name": "Josh (Default)", "category": "premade"}
         ]
 
+    # Rates are USD per call-minute, reconciled against voice/cost_model.json and the
+    # providers' actual billing units. The previous values understated every line
+    # (TTS worst, 5.1x) because they were per-minute guesses where the vendor bills
+    # per character. See tests/test_cost_model_reconciliation.py for the derivation.
+    #
+    # The audited all-in figure is 0.135 CAD/min = 0.0993 USD/min at 1.36.
+    # These rates are deliberately the audited figures, not a conservative uplift:
+    # the reservation layer adds its own headroom (see RESERVE_SAFETY_FACTOR).
+    RATE_TELEPHONY_SIGNALWIRE_USD = 0.0066      # $0.0066/min inbound, confirmed list price
+    RATE_TELEPHONY_OTHER_USD = 0.003
+    RATE_STT_USD = 0.01118                      # 0.0152 CAD/min audited allowance / 1.36
+    RATE_LLM_USD = 0.005                        # 0.015 USD per 3-min call / 3
+    # ElevenLabs bills USD per 1000 CHARS, not per minute. 0.18 USD/kchar x 425
+    # chars/min = 0.0765 USD/min, which is 0.104 CAD/min - the audit figure.
+    ELEVENLABS_USD_PER_1000_CHARS = 0.18
+    CHARS_PER_CALL_MINUTE = 425
+    RATE_TTS_FALLBACK_USD = 0.001
+    # Multiplier applied when computing the amount to RESERVE at admission. Settlement
+    # books the measured cost, so a reservation that is too high is refunded, while one
+    # that is too low silently overspends the cap.
+    #
+    # IMPORTANT: this is a margin over an AVERAGE estimate, not a ceiling. It cannot by
+    # itself bound the worst case, because TTS cost scales with characters spoken and
+    # nothing caps those. Use calculate_call_cost_ceiling() for the reserve, which uses
+    # the per-call character bound and the high chars/minute figure.
+    RESERVE_SAFETY_FACTOR = 1.25
+
+    @staticmethod
+    def calculate_call_cost_ceiling(duration_seconds: int, provider: str = "signalwire",
+                                   tts_provider: str = "elevenlabs",
+                                   fx_buffer: bool = True) -> Dict[str, float]:
+        """Upper bound on what a call of this duration can possibly cost.
+
+        Unlike calculate_call_cost, this uses the MAXIMUM characters per minute and caps
+        TTS characters at MAX_TTS_CHARS_PER_CALL. That makes it a true bound: no plausible
+        caller behaviour can exceed it, so it is safe to withhold as a reservation.
+
+        The two figures are deliberately different. The expected charge drives estimates
+        and reporting; the ceiling drives reservation. Using the average for reservation
+        is what allowed real spend to run past the approved cap.
+
+        fx_buffer: when True (default) the bound is multiplied by an FX/rounding buffer.
+        The FX rate is an ASSUMPTION, not a guaranteed maximum, so a ceiling that ignored
+        drift would stop being a ceiling the moment the rate moved. The buffer is
+        deliberately small (see FX_BUFFER_FACTOR) because it is applied on top of an
+        already-worst-case character count, not on top of an average.
+        """
+        from config import settings
+        minutes = max(duration_seconds / 60.0, 0.1)
+        chars = min(minutes * settings.MAX_TTS_CHARS_PER_MINUTE,
+                    settings.MAX_TTS_CHARS_PER_CALL)
+        if tts_provider == "elevenlabs":
+            tts_total = VoiceEngine.ELEVENLABS_USD_PER_1000_CHARS / 1000.0 * chars
+        else:
+            tts_total = minutes * VoiceEngine.RATE_TTS_FALLBACK_USD
+        other = (VoiceEngine.RATE_TELEPHONY_SIGNALWIRE_USD
+                 if provider == "signalwire" else VoiceEngine.RATE_TELEPHONY_OTHER_USD)
+        other += VoiceEngine.RATE_STT_USD + VoiceEngine.RATE_LLM_USD
+        total = minutes * other + tts_total
+        if fx_buffer:
+            total *= VoiceEngine.FX_BUFFER_FACTOR
+        total = round(total, 4)
+        return {
+            "minutes": round(minutes, 2),
+            "chars_bounded": round(chars, 1),
+            "cost_tts_max": round(tts_total, 4),
+            "cost_total_max": total,
+        }
+
+    # Buffers applied when the ceiling must survive assumptions rather than facts.
+    #
+    # FX_BUFFER_FACTOR covers the FX rate being an assumption (1.40 is a projection, not
+    # a guarantee) plus provider billing increments (ElevenLabs bills per 1000 chars in
+    # 1-char granularity; SignalWire bills per minute rounded up). 8% is chosen so the
+    # ceiling still holds if the CAD weakens materially further, without inflating the
+    # reserve enough to make calls unaffordable.
+    FX_BUFFER_FACTOR = 1.08
+
+    @staticmethod
+    def max_duration_that_fits(budget_usd: float, provider: str = "signalwire") -> int:
+        """Largest whole-second duration whose CEILING fits the budget.
+
+        Returns 0 when even one second cannot be reserved, which callers must treat as
+        "refuse admission" rather than "clamp". This is the preferred control: shape the
+        maximum exposure to the budget, instead of pretending a larger exposure fits.
+        """
+        if budget_usd is None or not (budget_usd > 0):
+            return 0
+        lo, hi = 0, 3600
+        # Ceiling is monotonic in duration, so binary search is exact and cheap.
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if VoiceEngine.calculate_call_cost_ceiling(mid, provider=provider)["cost_total_max"] <= budget_usd:
+                lo = mid
+            else:
+                hi = mid - 1
+        return lo
+
     @staticmethod
     def calculate_call_cost(duration_seconds: int, provider: str = "signalwire", tts_provider: str = "elevenlabs") -> Dict[str, float]:
         minutes = max(duration_seconds / 60.0, 0.1)
-        telephony_rate = 0.0055 if provider == "signalwire" else 0.003
-        stt_rate = 0.0043
-        llm_rate = 0.002
-        tts_rate = 0.015 if tts_provider == "elevenlabs" else 0.001
-        
+        telephony_rate = (VoiceEngine.RATE_TELEPHONY_SIGNALWIRE_USD
+                          if provider == "signalwire" else VoiceEngine.RATE_TELEPHONY_OTHER_USD)
+        stt_rate = VoiceEngine.RATE_STT_USD
+        llm_rate = VoiceEngine.RATE_LLM_USD
+        if tts_provider == "elevenlabs":
+            tts_rate = (VoiceEngine.ELEVENLABS_USD_PER_1000_CHARS
+                        / 1000.0 * VoiceEngine.CHARS_PER_CALL_MINUTE)
+        else:
+            tts_rate = VoiceEngine.RATE_TTS_FALLBACK_USD
+
         total_per_min = telephony_rate + stt_rate + llm_rate + tts_rate
         bland_rate_per_min = 0.12
         

@@ -19,7 +19,21 @@ import urllib.parse
 from datetime import datetime
 from contextlib import contextmanager
 from typing import List, Dict, Any, Optional, Tuple
-from config import settings, is_serverless_runtime
+import config as config_module
+from config import install_live_settings as _install_live_settings
+from config import is_serverless_runtime
+
+# Attribute reads resolve against the live config, so a reloaded config is honoured
+# (see config.LiveSettings). `config_module` stays imported for callers that reach
+# through this module.
+settings = _install_live_settings()
+
+# Columns a call update may write. Shared by the SQLite and shared-state paths so the
+# two cannot drift, and so a column name is never taken from an untrusted key.
+CALL_FIELD_ALLOWLIST = frozenset({
+    "status", "ended_at", "duration_seconds", "cost_telephony", "cost_llm",
+    "cost_tts", "cost_total", "extracted_data", "outcome_status", "settlement_source",
+})
 
 class Database:
     # Durable accounting outlives the short marker and 24h call-state TTL.
@@ -290,12 +304,53 @@ class Database:
     # -------------------------------------------------------------------------
     def _call_reserve_usd(self) -> Tuple[Optional[float], Optional[str]]:
         """Reads the per-call budget reservation; fails closed on bad configuration."""
+        # The reservation is a CEILING, not the expected charge: it is what admission
+        # withholds so concurrent calls cannot jointly overrun the cap. Settlement later
+        # books the measured cost and refunds the difference, so reserving high is safe
+        # while reserving low silently permits overspend.
+        #
+        # It is computed from calculate_call_cost_ceiling(), which bounds TTS characters,
+        # NOT from the average per-minute estimate. A margin over an average is not a
+        # ceiling: TTS is billed per character, so without a character bound the worst
+        # case is unbounded and no reservation could be a true limit.
+        # NO OVERRIDE PATH. There is deliberately no environment variable that can set
+        # the reservation below the computed ceiling. APEX_MAX_CALL_RESERVE_USD used to
+        # do exactly that: setting it to 0.01 admitted calls while reserving 0.01 against
+        # a 3.57 ceiling, leaving the difference unbacked. An override can only ever make
+        # the reservation LARGER (more conservative), never smaller.
+        budget = settings.MONTHLY_BUDGET_LIMIT_USD
         try:
-            reserve = float(os.getenv("APEX_MAX_CALL_RESERVE_USD", "3.00"))
+            from voice_engine import VoiceEngine
+            ceiling = VoiceEngine.calculate_call_cost_ceiling(
+                settings.MAX_CALL_DURATION_SECONDS, provider="signalwire")
+            reserve = ceiling["cost_total_max"]
+        except Exception as exc:
+            # Fail closed: an uncomputable ceiling means admission stops, not that it
+            # proceeds with a guessed reservation.
+            try:
+                self.note_ops_error("reserve_ceiling_uncomputable")
+            except Exception:
+                pass
+            return None, f"Reservation ceiling unavailable ({type(exc).__name__})"
+        if settings.MAX_CALL_DURATION_SECONDS <= 0:
+            # The effective duration collapsed to 0 because even the minimum call cannot
+            # be reserved inside this budget. Refuse rather than run unreserved.
+            return None, "No call length fits the budget"
+        if budget > 0 and reserve > budget + 1e-9:
+            try:
+                self.note_ops_error("reserve_exceeds_budget_refused")
+            except Exception:
+                pass
+            return None, "Maximum call exposure exceeds the budget"
+        # Raising the reservation is allowed; lowering it is not.
+        try:
+            requested = float(os.getenv("APEX_MAX_CALL_RESERVE_USD", "0") or 0)
         except (TypeError, ValueError):
             return None, "Invalid call budget reservation"
-        # Fail closed if a full-duration call cannot fit the configured budget reserve.
-        budget = settings.MONTHLY_BUDGET_LIMIT_USD
+        if not math.isfinite(requested) or requested < 0:
+            return None, "Invalid call budget reservation"
+        if requested > reserve:
+            reserve = requested
         if not math.isfinite(reserve) or not math.isfinite(budget) or not 0 < reserve <= budget:
             return None, "Invalid call budget reservation"
         return reserve, None
@@ -389,6 +444,64 @@ class Database:
             return base64.b64decode(encoded)
         except Exception:
             return None
+
+    # ---- platform call slots -------------------------------------------------
+    # MAX_CONCURRENT_CALLS == 1 keeps the original single string key (every existing
+    # script, mock and runbook is unchanged). A value above 1 stores the slots as a sorted
+    # set under the same key name: member = call id, score = expiry (a far-future score for
+    # hosted calls, which keep the slot until the carrier or the stale sweep settles them).
+    HOSTED_SLOT_SCORE = "9999999999"
+
+    def multi_slot_mode(self) -> bool:
+        return settings.MAX_CONCURRENT_CALLS > 1
+
+    def slot_holder_matches(self, call_id: str) -> bool:
+        if self.multi_slot_mode():
+            return self._upstash_cmd(["ZSCORE", self.ACTIVE_CALL_KEY, call_id]) is not None
+        return self._upstash_cmd(["GET", self.ACTIVE_CALL_KEY]) == call_id
+
+    def active_slot_ids(self) -> List[str]:
+        """Call ids currently holding a platform slot (empty when idle)."""
+        if self.multi_slot_mode():
+            self._upstash_cmd(["ZREMRANGEBYSCORE", self.ACTIVE_CALL_KEY, "-inf", str(int(time.time()))])
+            ids = self._upstash_cmd(["ZRANGE", self.ACTIVE_CALL_KEY, "0", "-1"])
+            return [i for i in (ids or []) if isinstance(i, str) and i]
+        holder = self._upstash_cmd(["GET", self.ACTIVE_CALL_KEY])
+        return [holder] if isinstance(holder, str) and holder else []
+
+    @staticmethod
+    def _multi_slot_acquire_script(script: str) -> str:
+        """Derive the multi-slot admission script from the single-slot one.
+
+        Budget reservation, replay and recovery logic stay byte-identical; only how the
+        slot is read, counted and held changes. Each replacement must match exactly once,
+        so a future edit to the base script fails loudly instead of silently diverging.
+        """
+        swaps = [
+            ("local lock = redis.call('GET', KEYS[1])",
+             "local limit = tonumber(ARGV[8])\n"
+             "            redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', ARGV[9])\n"
+             "            local lock = nil\n"
+             "            if redis.call('ZSCORE', KEYS[1], ARGV[1]) then lock = ARGV[1] end\n"
+             "            local full = (not lock) and (redis.call('ZCARD', KEYS[1]) >= limit)"),
+            ("redis.call('SET', KEYS[1], ARGV[1], 'EX', tonumber(ARGV[2]))",
+             "redis.call('ZADD', KEYS[1], tonumber(ARGV[9]) + tonumber(ARGV[2]), ARGV[1])"),
+            ("redis.call('SET', KEYS[1], ARGV[1])",
+             "redis.call('ZADD', KEYS[1], 9999999999, ARGV[1])"),
+            ("if lock then return 0 end", "if full then return 0 end"),
+        ]
+        for old, new in swaps:
+            if script.count(old) != 1:
+                raise RuntimeError("Admission script changed; multi-slot derivation needs review")
+            script = script.replace(old, new)
+        return script
+
+    @staticmethod
+    def _multi_slot_release_script(script: str) -> str:
+        old = "if redis.call('GET', KEYS[1]) == ARGV[1] then redis.call('DEL', KEYS[1]) end"
+        if script.count(old) != 1:
+            raise RuntimeError("Settlement script changed; multi-slot derivation needs review")
+        return script.replace(old, "redis.call('ZREM', KEYS[1], ARGV[1])")
 
     def try_acquire_call_slot(self, call_record: Dict[str, Any]) -> Tuple[bool, Optional[str], Optional[str]]:
         """
@@ -491,13 +604,17 @@ class Database:
             redis.call('SET', KEYS[4], ARGV[6], 'EX', tonumber(ARGV[7]))
             return 1
             """
+            extra_args: List[str] = []
+            if self.multi_slot_mode():
+                script = self._multi_slot_acquire_script(script)
+                extra_args = [str(settings.MAX_CONCURRENT_CALLS), str(int(time.time()))]
             try:
                 ok = self._upstash_cmd(["EVAL", script, "7", self.ACTIVE_CALL_KEY,
                                         f"apex:spend:{month_key}", f"apex:reserve:{call_id}",
                                         f"apex:acct:{call_id}", f"apex:call:{call_id}", self.CALL_PAUSE_KEY, self.SCHEDULER_KEY,
                                         call_id, "0" if hosted else str(settings.MAX_CALL_DURATION_SECONDS + 15),
                                         marker_ttl, str(reserve), str(settings.MONTHLY_BUDGET_LIMIT_USD),
-                                        accounting_value, acct_ttl])
+                                        accounting_value, acct_ttl, *extra_args])
             except RuntimeError:
                 return False, "Durable budget/lock store unavailable", None
             if ok == 7:
@@ -738,6 +855,8 @@ class Database:
             return 1
             """
             new_cost = max(0.0, float(cost_delta))
+            if ledger == "live" and self.multi_slot_mode():
+                script = self._multi_slot_release_script(script)
             if ledger == "live":
                 keys = [self.ACTIVE_CALL_KEY, f"apex:spend:{acct_month}", f"apex:acct:{call_id}", f"apex:reserve:{call_id}"]
             else:
@@ -992,10 +1111,7 @@ class Database:
 
     def update_call(self, call_id: str, updates: Dict[str, Any]):
         if self.uses_shared_state():
-            allowed = {
-                "status", "ended_at", "duration_seconds", "cost_telephony", "cost_llm",
-                "cost_tts", "cost_total", "extracted_data", "outcome_status", "settlement_source",
-            }
+            allowed = CALL_FIELD_ALLOWLIST
             if set(updates) - allowed:
                 raise ValueError("Invalid call update field")
             self._atomic_update_state(call_id, updates=updates)
@@ -1003,10 +1119,17 @@ class Database:
         fields = []
         params = []
         for k, v in updates.items():
+            # The column name is interpolated into SQL, so it must come from the
+            # allowlist. Without this a caller-supplied key could inject a column
+            # expression; the shared-state path above already enforces the same set.
+            if k not in CALL_FIELD_ALLOWLIST:
+                raise ValueError("Invalid call update field")
             if k in ["dynamic_vars_applied", "extracted_data"] and isinstance(v, (dict, list)):
                 v = json.dumps(v)
             fields.append(f"{k} = ?")
             params.append(v)
+        if not fields:
+            return
         params.append(call_id)
         with self.get_connection() as conn:
             cursor = conn.cursor()
@@ -1125,8 +1248,8 @@ class Database:
 
     def count_active_calls(self) -> int:
         if settings.UPSTASH_REDIS_REST_URL and settings.UPSTASH_REDIS_REST_TOKEN:
-            holder = self._upstash_cmd(["GET", "apex:active_call_lock"])
-            return 1 if holder else 0
+            # In multi-slot mode the slots are a sorted set, so counting them matters.
+            return len(self.active_slot_ids())
         with self.get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute("SELECT COUNT(*) as cnt FROM calls WHERE status IN ('ringing', 'in-progress')")

@@ -81,6 +81,12 @@
   </section>
 
   <section>
+    <h2>Usage metering</h2>
+    <p class="muted">Calls that settled but whose plan usage has not been written yet. A non-zero count means a tenant's minute figure is temporarily behind real usage. Stuck means the retry count passed the warning threshold.</p>
+    <p id="usage-pending">Sign in to load metering backlog.</p>
+  </section>
+
+  <section>
     <h2>Errors</h2>
     <ul id="errors"></ul>
   </section>
@@ -108,6 +114,7 @@ function clearDashboard() {
   $("stale").replaceChildren();
   $("messages").replaceChildren();
   $("errors").replaceChildren();
+  $("usage-pending").textContent = "Sign in to load metering backlog.";
   $("readiness-steps").replaceChildren();
   $("readiness-summary").textContent = "Not run yet.";
 }
@@ -171,6 +178,14 @@ function renderDashboard(data) {
   if (!errors.length) addItem("errors", "No recorded errors.");
   errors.forEach((entry) => addItem("errors", [entry.at, entry.code].filter(Boolean).join(" · ")));
   (data.unavailable || []).forEach((name) => addItem("errors", "Section unavailable: " + name));
+
+  const pending = Number(data.usagePending || 0);
+  const stuck = data.tenantUsageStuck === true;
+  $("usage-pending").textContent = stuck
+    ? pending + " call(s) waiting to be metered, and the retry count has passed the warning threshold. Investigate the usage store."
+    : pending
+      ? pending + " call(s) waiting to be metered. This retries every maintenance cycle."
+      : "No calls waiting to be metered.";
 }
 
 $("refresh").onclick = status;

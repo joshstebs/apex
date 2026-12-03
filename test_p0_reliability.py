@@ -2,6 +2,7 @@
 import os, json, urllib.parse
 
 os.environ['VERCEL'] = '1'
+os.environ['APEX_ENVIRONMENT'] = 'local'  # synthetic webhook lifecycle only
 os.environ['APEX_ADMIN_TOKEN'] = 'test-only-secret'
 # Reserve must be valid for tests that exercise admission paths.
 os.environ['APEX_MAX_CALL_RESERVE_USD'] = '3.00'
@@ -213,7 +214,9 @@ assert state is not None, 'durable state missing'
 transcripts = state.get('transcripts', [])
 assistant_greetings = [t for t in transcripts if t.get('speaker') == 'assistant']
 assert len(assistant_greetings) == 1, transcripts
-assert float(redis.get('apex:spend:{}'.format(__import__('datetime').datetime.utcnow().strftime('%Y-%m')), 0)) == 3.0, redis
+held = float(redis.get('apex:spend:{}'.format(__import__('datetime').datetime.utcnow().strftime('%Y-%m')), 0))
+assert held >= settings.ceiling_cost_usd(settings.MAX_CALL_DURATION_SECONDS), redis
+assert held <= settings.MONTHLY_BUDGET_LIMIT_USD, redis
 marker = json.loads(redis.get('apex:reserve:CA_retry_1')); assert marker.get('month') and float(marker.get('reserve',0)) > 0
 print('PASS: same-CallSid retry reuses state without duplicate greeting/reservation')
 

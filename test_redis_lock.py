@@ -14,6 +14,7 @@ from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 os.environ["VERCEL"] = "1"
+os.environ["APEX_ENVIRONMENT"] = "local"  # synthetic webhook lifecycle only
 os.environ["CRON_SECRET"] = "redis-lock-scheduler-secret"
 os.environ["APEX_MAX_CALL_RESERVE_USD"] = "3.00"
 from fastapi.testclient import TestClient

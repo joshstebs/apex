@@ -1,6 +1,7 @@
 """Offline staged receptionist tests. No external API requests."""
 import os, json, urllib.parse
 os.environ["VERCEL"] = "1"
+os.environ["APEX_ENVIRONMENT"] = "local"  # synthetic route checks
 os.environ["APEX_ADMIN_TOKEN"] = "test-admin"
 from fastapi.testclient import TestClient
 from app import app, db, settings, telephony

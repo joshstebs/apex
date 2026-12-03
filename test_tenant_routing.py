@@ -78,7 +78,9 @@ def configure(tmp_path):
         "APEX_TTS_PROVIDER": "carrier",
         "RECEPTIONIST_ENABLED": "true",
         "APEX_ADMIN_TOKEN": "routing-admin",
-        "MONTHLY_BUDGET_LIMIT_USD": "5.00",
+        # The fixture admits two sequential calls. The CAD cap is authoritative;
+        # a USD environment override no longer raises the budget.
+        "MONTHLY_BUDGET_LIMIT_CAD": "10.00",
         "APEX_MAX_CALL_RESERVE_USD": "1.00",
         "CRON_SECRET": "routing-scheduler",
         "REQUIRE_MATCHING_INBOUND_NUMBER": "true",
@@ -107,8 +109,8 @@ def build(tmp_path, command):
     return app_module, world, service
 
 
-def signed_post(client, fields):
-    path = "/webhooks/signalwire/voice"
+def signed_post(client, fields, endpoint="voice"):
+    path = f"/webhooks/signalwire/{endpoint}"
     payload = urllib.parse.urlencode(fields)
     canonical = "https://qa.invalid" + path + "".join(k + fields[k] for k in sorted(fields))
     digest = hmac.new(SIGNING_KEY.encode(), canonical.encode(), hashlib.sha1).digest()
@@ -135,6 +137,11 @@ def run():
                 assert said and "Business A" in said, said
                 assert "Business B" not in said
                 assert module.db.get_call("CA-routing-0001")["tenant_id"] == world["a"]["tenant"].id
+
+                # The platform admits one live call at a time, so end A first.
+                ended = signed_post(client, {"CallSid": "CA-routing-0001", "CallStatus": "completed",
+                                             "CallDuration": "20"}, endpoint="status")
+                assert ended.status_code == 200, ended.text
 
                 b = signed_post(client, {"CallSid": "CA-routing-0002",
                                          "From": "+12025550177", "To": DID_B})

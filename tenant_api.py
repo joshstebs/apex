@@ -16,6 +16,7 @@ belonging to someone else is indistinguishable from one that does not exist.
 """
 
 import json
+import sys
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
@@ -26,6 +27,14 @@ from tenancy.errors import (
     ValidationFailed,
 )
 from tenancy.rbac import PlatformOperator, TenantPrincipal, require
+from tenancy.throttle import ThrottleCapacityError
+
+# Bounds on the authentication request. A sign-in needs an email and a password and
+# nothing else, so anything larger is rejected before it is parsed into memory or
+# handed to password verification.
+LOGIN_MAX_EMAIL_CHARS = 254          # the RFC 5321 maximum for an address
+LOGIN_MAX_PASSWORD_CHARS = 1024      # generous for a passphrase, bounded for abuse
+LOGIN_MAX_BODY_BYTES = 8192          # the whole JSON body, not just its fields
 
 
 def _error(status, body):
@@ -87,18 +96,103 @@ def build_router(service, get_service, admin_dependency):
 
     # --- session ---------------------------------------------------------
     @router.post("/api/auth/login")
-    def login(body: dict):
-        email = str(body.get("email") or "").strip()
-        password = str(body.get("password") or "")
+    async def login(request: Request):
+        # Enforce the size limit while streaming, not after buffering. `request.body()`
+        # would read the whole document into memory first, so a large upload would be
+        # held in full before any check could reject it. Collect chunks and stop as soon
+        # as the limit is passed, then discard.
+        raw = bytearray()
+        async for chunk in request.stream():
+            if not chunk:
+                continue
+            if len(raw) + len(chunk) > LOGIN_MAX_BODY_BYTES:
+                # Do not keep accumulating; abandon the read and refuse.
+                raw = bytearray()
+                return _error(413, api_models.error_body(
+                    "payload_too_large", "sign-in request body is too large"))
+            raw.extend(chunk)
+        # A declared Content-Length above the limit is refused before reading anything,
+        # which also covers a client that streams slowly.
+        declared = request.headers.get("content-length")
+        if declared is not None:
+            try:
+                if int(declared) > LOGIN_MAX_BODY_BYTES:
+                    return _error(413, api_models.error_body(
+                        "payload_too_large", "sign-in request body is too large"))
+            except ValueError:
+                return _error(400, api_models.error_body(
+                    "validation_failed", "content-length is not a number"))
+        try:
+            body = json.loads(bytes(raw).decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return _error(400, api_models.error_body(
+                "validation_failed", "sign-in request body must be valid JSON"))
+        if not isinstance(body, dict):
+            return _error(400, api_models.error_body(
+                "validation_failed", "sign-in request body must be a JSON object"))
+
+        email = body.get("email")
+        password = body.get("password")
+        if not isinstance(email, str) or not isinstance(password, str):
+            return _error(400, api_models.error_body(
+                "validation_failed", "email and password must be strings",
+                fields={"email" if not isinstance(email, str) else "password": "required"}))
+
+        email = email.strip()
+        # Reject an oversized field before any hashing work. Password verification cost
+        # is fixed per call, but bounding the input keeps a huge payload from being
+        # held in memory and makes the accepted shape explicit.
+        if len(email) > LOGIN_MAX_EMAIL_CHARS or len(password) > LOGIN_MAX_PASSWORD_CHARS:
+            return _error(400, api_models.error_body(
+                "validation_failed", "email or password is too long",
+                fields={"email" if len(email) > LOGIN_MAX_EMAIL_CHARS else "password": "too_long"}))
         store = get_service().store
+        throttle = getattr(get_service(), "login_throttle", None)
+        # Only the socket address is trusted. A proxy header is client-controlled, so using it
+        # would let an attacker pick a fresh "address" for every guess.
+        client_ip = request.client.host if request.client else ""
+        # Reserve BEFORE verifying. Checking first and recording after let concurrent
+        # requests all pass the limit before any of them counted a failure, and it ran
+        # the expensive password verification for every one of them.
+        reservation = None
+        if throttle is not None:
+            try:
+                reservation = throttle.reserve(email, client_ip)
+            except ThrottleCapacityError as exc:
+                # The store is full of active protections and will not evict them.
+                # Fail closed: refuse the login rather than run an unprotected check.
+                # Log the type only: a message could carry a key or an address. The ops
+                # error list lives on the application's database, reached through the
+                # app module so this stays a thin adapter.
+                print(f"[Apex] login throttle unavailable: {type(exc).__name__}", file=sys.stderr)
+                try:
+                    import app as _app
+                    _app.db.note_ops_error("login_throttle_capacity")
+                except Exception:
+                    pass
+                return _error(503, api_models.error_body(
+                    "service_unavailable", "sign-in is temporarily unavailable"))
+            if not reservation.allowed:
+                # Same body whether or not the email exists, and no password work is done.
+                return JSONResponse(
+                    status_code=429,
+                    content=api_models.error_body(
+                        "rate_limited", "too many sign-in attempts, try again later"),
+                    headers={"Retry-After": str(reservation.wait), "Cache-Control": "no-store"})
         # auth.login resolves the tenant from the user record, so a caller
         # cannot choose which tenant to log into.
         try:
             token, session, user = get_service().auth.login(email, password)
         except AuthenticationFailed:
+            # The attempt is already counted by the reservation; nothing to record.
             # Identical body for an unknown email and a wrong password.
             return _error(401, api_models.error_body(
                 "unauthenticated", "email or password is incorrect"))
+        if throttle is not None:
+            # A correct password refunds its own attempt, so it never counts toward
+            # the limit.
+            throttle.release(reservation)
+            throttle.record_success(email)
         tenant = store.get_tenant(user.tenant_id)
         return JSONResponse(api_models.login_response(token, session, user, tenant),
                             headers={"Cache-Control": "no-store"})

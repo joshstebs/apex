@@ -1,6 +1,7 @@
 """Offline tests for Redis-authoritative serverless state; no provider calls."""
 import os, time, json, urllib.parse
 os.environ['VERCEL']='1'
+os.environ['APEX_ENVIRONMENT']='local'  # synthetic webhook lifecycle only
 os.environ['APEX_ADMIN_TOKEN']='test-only-secret'
 from fastapi.testclient import TestClient
 from app import app, db, settings, telephony
