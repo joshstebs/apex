@@ -56,7 +56,9 @@ Applied only for the session, and reverted after:
 APEX_ENVIRONMENT=production
 RECEPTIONIST_ENABLED=true
 TENANCY_ENABLED=true          # after the backfill migration (see below)
-MONTHLY_BUDGET_LIMIT_USD=5.00 # the pilot ceiling, not a carrier cap
+MONTHLY_BUDGET_LIMIT_CAD=5.00 # the pilot ceiling, held in CAD, not a carrier cap
+# MONTHLY_BUDGET_LIMIT_USD is left unset: it defaults to 3.57 USD, derived from
+# the CAD ceiling at the worst-case FX rate of 1.40 so the CAD ceiling holds.
 APEX_MAX_CALL_RESERVE_USD=1.00
 MAX_CALL_DURATION_SECONDS=180 # matches the pilot cap
 MAX_CONCURRENT_CALLS=1
