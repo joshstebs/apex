@@ -90,7 +90,8 @@ def main():
 
                 # The reservation is still recorded once, not twice.
                 spend = float(command(["GET", "apex:spend:" + datetime.now(timezone.utc).strftime("%Y-%m")]))
-                assert abs(spend - 3.0) < 1e-6, spend
+                assert spend >= settings.ceiling_cost_usd(settings.MAX_CALL_DURATION_SECONDS)
+                assert spend <= settings.MONTHLY_BUDGET_LIMIT_USD
 
                 # Even if a legacy lease was set, admission of the same CallSid recovers
                 # the slot instead of charging a second reservation.

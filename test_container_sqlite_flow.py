@@ -26,7 +26,9 @@ settings.MAX_CALL_DURATION_SECONDS = 1200
 
 def run():
     assert settings.durable_storage_usable() is True, "a container with a volume is durable"
-    assert settings.inbound_live_calls_possible() is True
+    # The SQLite lifecycle is testable offline; Gather has no carrier whole-call
+    # cutoff, so this deployment must still refuse actual live admission.
+    assert settings.inbound_live_calls_possible() is False
 
     with tempfile.TemporaryDirectory() as volume:
         db = Database(os.path.join(volume, "voice_agents.db"))

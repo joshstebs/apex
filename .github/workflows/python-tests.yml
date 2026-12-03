@@ -27,7 +27,16 @@ jobs:
       - run: python -m compileall -q app.py config.py database.py telephony.py voice_engine.py api qa
       - run: python -m qa.run_legacy
       - run: python -m pytest -q qa/test_calls.py qa/test_legacy_runner.py --junitxml=call-checks.xml
+      - run: python -m pytest -q test_phase2_remediation.py test_audit_tenant_settlement.py test_spending_caps.py test_phase2_patch_reconciliation.py test_phase2_concurrency.py test_tenant_backfill.py test_dashboard_regressions.py test_upstash_contract.py --junitxml=phase2-checks.xml
+      # Boots a fresh app per case; needs its own process so its settings bind.
+      - run: python -m pytest -q test_login_throttle_hardening.py test_throttle_review_findings.py test_webhook_signature_matrix.py tests/test_trusted_proxy.py --junitxml=throttle-checks.xml
+      - run: python -m pytest -q test_soak_simulated_calls.py --junitxml=soak-checks.xml
+      # This module reloads config to exercise TENANCY_ENABLED, so it runs in its own process.
+      - run: python -m pytest -q test_tenancy_flag.py --junitxml=tenancy-flag-checks.xml
       - run: python -m pytest -q qa/test_tenant_contract.py --tenant-fixture-plugin --junitxml=tenancy-checks.xml
+      - run: python -m pytest -q tests/test_legacy_invariants.py tests/test_reserve_ceiling.py tests/test_release_gates_pilot.py tests/test_tink_findings.py --junitxml=financial-controls.xml
+      # This fixture reloads app/config; a separate interpreter keeps its state isolated.
+      - run: python -m pytest -q tests/test_financial_acceptance.py --junitxml=financial-acceptance.xml
       - run: python -m qa.benchmark --check --output offline-benchmark.json
       - uses: actions/upload-artifact@v4
         if: always()
@@ -35,7 +44,13 @@ jobs:
           name: offline-call-results
           path: |
             call-checks.xml
+            phase2-checks.xml
+            throttle-checks.xml
+            soak-checks.xml
+            tenancy-flag-checks.xml
             tenancy-checks.xml
+            financial-controls.xml
+            financial-acceptance.xml
             offline-benchmark.json
           if-no-files-found: ignore
 

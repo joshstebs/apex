@@ -390,6 +390,25 @@ class UsageRecord(_Record):
     calls: int = 0
     tts_characters: int = 0
     stt_seconds: float = 0.0
+    # "carrier" once the carrier reported the billed duration, "provisional" for an estimate
+    # (stale sweep or manual settlement) that a later carrier callback may correct.
+    source: str = ""
+    # Monotonic write marker (epoch seconds). A replay older than the stored record must
+    # not replace it, so a retried queue entry cannot undo a newer carrier figure.
+    recorded_at: float = 0.0
+
+
+@dataclass
+class SpendingCapRecord(_Record):
+    """An operator-set ceiling on one tenant's billable minutes and/or estimated spend.
+
+    Persisted as a tenant record so it survives a restart, is purged when the tenant
+    is deleted, and can be read at call admission. A tenant cannot raise its own cap.
+    """
+    cap_minutes: object = None
+    cap_cad_cents: object = None
+    set_by: str = ""
+    set_at: str = ""
 
 
 RECORD_KINDS = {
@@ -399,4 +418,5 @@ RECORD_KINDS = {
     "transcripts": TranscriptRecord,
     "customers": CustomerRecord,
     "usage": UsageRecord,
+    "spending_caps": SpendingCapRecord,
 }

@@ -60,8 +60,7 @@ def tenant_world(request, tmp_path):
         "ELEVENLABS_API_KEY": "",
         "APEX_TTS_PROVIDER": "carrier",
         "RECEPTIONIST_ENABLED": "true",
-        "MONTHLY_BUDGET_LIMIT_USD": "5.00",
-        "APEX_MAX_CALL_RESERVE_USD": "1.00",
+        "MONTHLY_BUDGET_LIMIT_CAD": "20.00",
         "CRON_SECRET": "integrated-scheduler-secret",
     }
 
